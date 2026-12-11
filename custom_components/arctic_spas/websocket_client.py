@@ -10,7 +10,9 @@ Protocol:
   - Server pushes JSON messages: {"action": "publish", "topic": "<t>", "data": {...}}
   - Topics: live, sett, const, error, status, update-status, diagnostic
   - Commands are sent as plain JSON: {"P1next": 1}, {"setTSP": 97}, etc.
-  - The "live" topic streams at ~500ms intervals after initial query
+  - The "live" topic is published mainly when values change; the client
+    re-sends {"query": 0} every _WS_QUERY_INTERVAL to refresh state and keep
+    the receive watchdog fed
 """
 from __future__ import annotations
 
@@ -38,7 +40,8 @@ _WS_PORT = 8765
 _RECONNECT_DELAYS = (5, 10, 30, 60, 120)
 _MAC_RECOVERY_THRESHOLD = 3
 _WS_HEARTBEAT = 30.0   # WebSocket ping interval (catches dead TCP connections)
-_RECEIVE_TIMEOUT = 90.0  # No message for this long → force reconnect
+_RECEIVE_TIMEOUT = 90.0  # No message for this long → force reconnect (pings don't count)
+_WS_QUERY_INTERVAL = 60.0  # Re-request a full state dump this often; keeps the receive watchdog fed
 
 
 _MAC_RE = re.compile(r"([0-9a-fA-F]{2}[:\-]){5}[0-9a-fA-F]{2}")
@@ -147,6 +150,7 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
         self._session: aiohttp.ClientSession | None = None
         self._reader_task: asyncio.Task | None = None
         self._supervisor_task: asyncio.Task | None = None
+        self._query_task: asyncio.Task | None = None
         self._running = False
         self._reconnect_attempt: int = 0
 
@@ -295,9 +299,18 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
         # Send initial query to trigger full state dump
         await self._ws.send_json({"query": 0})
         self._reader_task = asyncio.create_task(self._reader_loop())
+        self._query_task = asyncio.create_task(self._query_loop())
         _LOGGER.debug("WebSocket: connected to %s:%d", self._host, _WS_PORT)
 
     async def _close(self) -> None:
+        if self._query_task and not self._query_task.done():
+            self._query_task.cancel()
+            # asyncio.wait() rather than `try: await task / except CancelledError`:
+            # it never raises the query task's CancelledError, yet still lets a
+            # cancellation aimed at the caller (e.g. stop() cancelling the
+            # supervisor mid-close) propagate instead of being swallowed.
+            await asyncio.wait({self._query_task})
+        self._query_task = None
         if self._ws and not self._ws.closed:
             await self._ws.close()
         self._ws = None
@@ -378,6 +391,28 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
                 new_ip, err, old_host,
             )
             self._host = old_host
+
+    async def _query_loop(self) -> None:
+        """Periodically request a fresh state dump from the spa.
+
+        The spa publishes "live" mainly when values change, and WebSocket
+        ping/pong frames never surface from receive(), so an idle but healthy
+        connection would otherwise trip _RECEIVE_TIMEOUT (jkol/ha-arctic-spas#3).
+        """
+        while self._running:
+            await asyncio.sleep(_WS_QUERY_INTERVAL)
+            ws = self._ws
+            if ws is None or ws.closed:
+                return
+            try:
+                await ws.send_json({"query": 0})
+            except (aiohttp.ClientError, ConnectionError, RuntimeError) as err:
+                # Transport is closing; the reader loop / supervisor handle the
+                # reconnect and already log it at WARNING. ConnectionError covers
+                # the builtin ConnectionResetError older aiohttp raises here.
+                _LOGGER.debug("WebSocket: periodic state query failed: %s", err)
+                return
+            _LOGGER.debug("WebSocket: periodic state query sent")
 
     async def _reader_loop(self) -> None:
         assert self._ws is not None

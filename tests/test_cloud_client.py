@@ -197,6 +197,20 @@ def test_dispatch_live(client):
     assert len(updates) == 1
 
 
+def test_dispatch_live_pump_low(client):
+    # YOC 3.x reports pump Low as raw 15 (jkol/ha-arctic-spas#4)
+    updates = []
+    client._on_update = lambda d: updates.append(d)
+
+    client._dispatch(
+        "arcticspa/42/spa-uuid-123/live",
+        json.dumps({"STemp": 100, "P1": 15}),
+    )
+
+    assert client._state["pump1"] == "low"
+    assert len(updates) == 1
+
+
 def test_dispatch_sett(client):
     updates = []
     client._on_update = lambda d: updates.append(d)

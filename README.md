@@ -37,7 +37,7 @@ Optional features (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 | Feature | Direct | Cloud |
 |---|---|---|
 | Internet required | No | Yes |
-| Update frequency | ~500ms real-time push | Real-time push |
+| Update frequency | Real-time push (full state refreshed about every 60 s) | Real-time push |
 | Power monitoring | Yes | Yes |
 | Heater state sensors | Yes | Yes |
 | Economy / exhaust sensors | Yes | Yes |
@@ -48,7 +48,7 @@ Optional features (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 
 ### Direct (recommended)
 
-Connects directly to the spa over WebSocket on port 8765. No internet required. ~500ms push updates, power monitoring, and full control with just the spa's local IP address.
+Connects directly to the spa over WebSocket on port 8765. No internet required. Real-time push updates, power monitoring, and full control with just the spa's local IP address.
 
 If the spa's IP changes (e.g. DHCP reassignment), the integration will automatically find the new IP via the spa's MAC address in the ARP table and persist the change.
 
@@ -133,10 +133,12 @@ segments:
 
 ### Direct mode
 - WebSocket endpoint: `ws://<spa-ip>:8765`
-- On connect, sends `{"query": 0}` to trigger a full state dump; spa then streams `live` at ~500ms
+- On connect, sends `{"query": 0}` to trigger a full state dump; the spa then pushes `live` updates as values change
 - Commands are JSON sent on the same connection (e.g. `{"P1next": 1}`, `{"setTSP": 102}`)
 - Reconnects automatically with exponential backoff (5 s → 10 s → 30 s → 60 s → 120 s)
-- A 30 s WebSocket ping keeps the TCP connection alive; if no data is received for 90 s the connection is dropped and reconnected
+- A 30 s WebSocket ping detects dead links. The spa pushes live updates mainly when values change, so an idle spa can be quiet for minutes; the integration therefore sends `{"query": 0}` every 60 s to request a full state snapshot
+- If no application message is received for 90 s (WebSocket pings do not count) the connection is dropped and reconnected
+- Live telemetry reports pump speed as `0` (off), `15` (low) and `100` (high) on YOC 3.x; the integration treats `15` as low, anything above `15` as high, and the legacy values `1` and `2` (from the pre-3.x protocol) still map to low and high
 - Power consumption is `current_adc × 1.87 W` (calibrated against an external watt meter), plus 1500 W while the heater is in warmup/heating — the current sensor under-reads the heater element (~5.4 kW actual vs ~3.9 kW reported, measured against the utility meter)
 
 ### Cloud mode
@@ -165,6 +167,10 @@ segments:
 ### Entities show as "Unavailable"
 - Check the **Connected** binary sensor — if it's off, the spa or network is unreachable
 - Direct mode reconnects automatically; Cloud mode re-authenticates and reconnects automatically
+- Before 0.3.7, Direct mode could reconnect about every 90 s while the spa was idle (warning `no message received for 90s — forcing reconnect`); this is fixed in 0.3.7
+
+### Pump 1 shows "Off" while running on Low
+- This was a pump state mapping bug, fixed in 0.3.7
 
 ### Optional entities not appearing (pH, ORP, blowers, power, etc.)
 - Entities are only created when the spa's `sett` topic reports the hardware as present
