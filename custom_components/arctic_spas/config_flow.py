@@ -1,11 +1,9 @@
 """Config flow for Arctic Spas integration."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
-import aiohttp
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
@@ -23,14 +21,14 @@ from .const import (
     CONF_CLOUD_SPA_ID,
     CONF_LOCAL_HOST,
     CONF_LOCAL_MAC,
+    CONF_LOCAL_TRANSPORT,
     CONF_MODE,
     DOMAIN,
     ConnectionMode,
 )
+from .local_detect import async_detect_local_transport
 
 _LOGGER = logging.getLogger(__name__)
-
-_WS_CONNECT_TIMEOUT = 5.0
 
 STEP_MODE_SCHEMA = vol.Schema(
     {
@@ -93,9 +91,9 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             host = user_input[CONF_LOCAL_HOST].strip()
 
-            error = await self._validate_ws(host)
-            if error:
-                errors["base"] = error
+            transport = await self._detect_transport(host)
+            if transport is None:
+                errors["base"] = "cannot_connect"
 
             if not errors:
                 unique_id = f"{host}:8765"
@@ -107,6 +105,7 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
                 entry_data: dict[str, Any] = {
                     CONF_MODE: ConnectionMode.DIRECT,
                     CONF_LOCAL_HOST: host,
+                    CONF_LOCAL_TRANSPORT: transport,
                 }
                 if mac:
                     entry_data[CONF_LOCAL_MAC] = mac
@@ -224,12 +223,16 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             host = user_input[CONF_LOCAL_HOST].strip()
-            error = await self._validate_ws(host)
-            if error:
-                errors["base"] = error
+            transport = await self._detect_transport(host)
+            if transport is None:
+                errors["base"] = "cannot_connect"
             else:
                 mac = await self._resolve_mac(host)
-                new_data: dict[str, Any] = {**entry.data, CONF_LOCAL_HOST: host}
+                new_data: dict[str, Any] = {
+                    **entry.data,
+                    CONF_LOCAL_HOST: host,
+                    CONF_LOCAL_TRANSPORT: transport,
+                }
                 if mac:
                     new_data[CONF_LOCAL_MAC] = mac
                 return self.async_update_reload_and_abort(entry, data=new_data)
@@ -292,29 +295,18 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
 
     # ── Helpers ──────────────────────────────────────────────────────────────
 
-    async def _validate_ws(self, host: str) -> str | None:
+    async def _detect_transport(self, host: str) -> str | None:
+        """Detect the spa's local transport, or None if nothing is reachable.
+
+        Returns ``"ws"`` (port 8765 WebSocket) or ``"mqtt"`` (port 1883 broker).
+        """
         try:
-            session = async_get_clientsession(self.hass)
-            ws = await asyncio.wait_for(
-                session.ws_connect(
-                    f"ws://{host}:8765",
-                    origin=f"http://{host}",
-                ),
-                timeout=_WS_CONNECT_TIMEOUT,
+            return await async_detect_local_transport(
+                host, session=async_get_clientsession(self.hass)
             )
-            try:
-                await ws.send_json({"query": 0})
-                msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    return "cannot_connect"
-            finally:
-                await ws.close()
-        except (TimeoutError, asyncio.TimeoutError, OSError):
-            return "cannot_connect"
         except Exception:  # noqa: BLE001
-            _LOGGER.exception("Unexpected error during WebSocket validation")
-            return "unknown"
-        return None
+            _LOGGER.exception("Unexpected error during local transport detection")
+            return None
 
     async def _resolve_mac(self, host: str) -> str | None:
         from .websocket_client import async_resolve_mac  # noqa: PLC0415

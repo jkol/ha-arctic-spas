@@ -52,6 +52,30 @@ def test_normalise_native_live_pump_high_firmware_quirk():
     assert result["pump1"] == "high"
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, "off"),
+        (15, "low"),  # YOC 3.x Low (jkol/ha-arctic-spas#4)
+        (100, "high"),  # YOC 3.x High
+        (16, "high"),
+        (14, "off"),
+        (1, "low"),  # legacy 0/1/2 convention
+        (2, "high"),
+    ],
+)
+def test_normalise_native_live_pump1_raw_values(raw, expected):
+    result = normalise_native_live({"P1": raw})
+    assert result["pump1"] == expected
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5])
+@pytest.mark.parametrize(("raw", "expected"), [(0, "off"), (15, "low"), (100, "high")])
+def test_normalise_native_live_other_pumps_raw_values(n, raw, expected):
+    result = normalise_native_live({f"P{n}": raw})
+    assert result[f"pump{n}"] == expected
+
+
 def test_normalise_native_live_lights_bool(native_live_payload):
     result = normalise_native_live(native_live_payload)
     assert result["lights"] is True

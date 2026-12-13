@@ -103,8 +103,13 @@ def normalise_native_live(payload: dict[str, Any]) -> dict[str, Any]:
 
         if canonical_key in ("pump1", "pump2", "pump3", "pump4", "pump5"):
             if isinstance(value, int):
+                # YOC 3.x native telemetry reports Off=0, Low=15, High=100
+                # (jkol/ha-arctic-spas#4); anything above 15 is high. The 0/1/2
+                # fallback is the legacy convention, kept so older payloads still map.
                 if value > 15:
                     value = "high"
+                elif value == 15:
+                    value = "low"
                 else:
                     value = PUMP_STATUS_MAP.get(value, "off")
         elif canonical_key == "filter_status":

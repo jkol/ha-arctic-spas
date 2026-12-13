@@ -9,6 +9,17 @@ class ArcticSpaApiError(Exception):
     """General API/connection error."""
 
 
+class ArcticSpaLocalScreenOnlyError(ArcticSpaApiError):
+    """The spa accepted the WebSocket upgrade then closed it with code 1008.
+
+    Firmware YOC 3.2.14+ restricts the port 8765 WebSocket to the spa's own
+    on-board touchscreen (loopback) and closes every other client with close
+    code 1008 / reason "local screen only". The local path on that firmware is
+    the MQTT broker instead, so callers should switch transports when they see
+    this error.
+    """
+
+
 class ArcticSpaClientBase(ABC):
     """Abstract base class for Arctic Spa clients (Direct and Cloud)."""
 

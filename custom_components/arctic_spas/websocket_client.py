@@ -10,7 +10,9 @@ Protocol:
   - Server pushes JSON messages: {"action": "publish", "topic": "<t>", "data": {...}}
   - Topics: live, sett, const, error, status, update-status, diagnostic
   - Commands are sent as plain JSON: {"P1next": 1}, {"setTSP": 97}, etc.
-  - The "live" topic streams at ~500ms intervals after initial query
+  - The "live" topic is published mainly when values change; the client
+    re-sends {"query": 0} every _WS_QUERY_INTERVAL to refresh state and keep
+    the receive watchdog fed
 """
 from __future__ import annotations
 
@@ -23,14 +25,12 @@ from typing import Any, Callable
 
 import aiohttp
 
-from .api import ArcticSpaApiError, ArcticSpaClientBase
-from .spa_data import (
-    SpaCapabilities,
-    normalise_native_error,
-    normalise_native_live,
-    normalise_native_sett,
-    resolve_native_capabilities,
+from .api import (
+    ArcticSpaApiError,
+    ArcticSpaClientBase,
+    ArcticSpaLocalScreenOnlyError,
 )
+from .native_protocol import NativeProtocolMixin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -38,7 +38,9 @@ _WS_PORT = 8765
 _RECONNECT_DELAYS = (5, 10, 30, 60, 120)
 _MAC_RECOVERY_THRESHOLD = 3
 _WS_HEARTBEAT = 30.0   # WebSocket ping interval (catches dead TCP connections)
-_RECEIVE_TIMEOUT = 90.0  # No message for this long → force reconnect
+_RECEIVE_TIMEOUT = 90.0  # No message for this long → force reconnect (pings don't count)
+_WS_QUERY_INTERVAL = 60.0  # Re-request a full state dump this often; keeps the receive watchdog fed
+_WS_CLOSE_LOCAL_SCREEN_ONLY = 1008  # Close code the YOC 3.2.14+ firmware uses to reject non-touchscreen clients
 
 
 _MAC_RE = re.compile(r"([0-9a-fA-F]{2}[:\-]){5}[0-9a-fA-F]{2}")
@@ -122,12 +124,13 @@ async def async_resolve_ip_for_mac(mac: str) -> str | None:
 
 
 
-class ArcticSpaWebSocketClient(ArcticSpaClientBase):
+class ArcticSpaWebSocketClient(NativeProtocolMixin, ArcticSpaClientBase):
     """Local WebSocket client for Arctic Spa (port 8765, firmware YOC 3.x+).
 
     Maintains a persistent aiohttp WebSocket connection and calls on_update
     whenever new spa data arrives. Commands are sent as JSON on the same
-    WebSocket connection.
+    WebSocket connection. Native-envelope parsing and the command payloads are
+    shared with the local MQTT transport via :class:`NativeProtocolMixin`.
     """
 
     def __init__(
@@ -136,22 +139,23 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
         mac: str | None = None,
         on_host_changed: Callable[[str], None] | None = None,
     ) -> None:
+        self._init_native_state()
         self._host = host
         self._mac = _normalise_mac(mac) if mac else None
         self._on_host_changed = on_host_changed
-        self._state: dict[str, Any] = {}
-        self._settings: dict[str, Any] = {}
-        self._config: dict[str, Any] = {}
-        self._on_update: Callable[[dict[str, Any]], None] | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._session: aiohttp.ClientSession | None = None
         self._reader_task: asyncio.Task | None = None
         self._supervisor_task: asyncio.Task | None = None
+        self._query_task: asyncio.Task | None = None
         self._running = False
         self._reconnect_attempt: int = 0
 
-        self._config_ready = asyncio.Event()
-        self._first_live_received = asyncio.Event()
+        # Set by the reader loop if the spa rejects us with a 1008
+        # "local screen only" close (YOC 3.2.14+ restricts port 8765 to the
+        # on-board touchscreen). wait_for_config() surfaces it so setup can
+        # fall back to the local MQTT transport.
+        self._screen_only = asyncio.Event()
 
     # ── Public properties ────────────────────────────────────────────────────
 
@@ -159,86 +163,12 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
     def commands_available(self) -> bool:
         return self._ws is not None and not self._ws.closed
 
-    def get_settings(self) -> dict[str, Any]:
-        return self._settings.copy()
-
-    def get_config(self) -> dict[str, Any]:
-        return self._config.copy()
-
     # ── ArcticSpaClientBase interface ────────────────────────────────────────
-
-    async def get_status(self) -> dict[str, Any]:
-        return self._state.copy()
 
     async def _send_command(self, payload: dict[str, Any]) -> None:
         if self._ws is None or self._ws.closed:
             raise ArcticSpaApiError("WebSocket not connected — cannot send command")
         await self._ws.send_json(payload)
-
-    async def set_temperature(self, setpoint_f: int) -> dict[str, Any]:
-        await self._send_command({"setTSP": setpoint_f})
-        return {}
-
-    async def set_lights(self, on: bool) -> dict[str, Any]:
-        await self._send_command({"Linext": 1})
-        return {}
-
-    async def set_pump(self, pump: str, state: str) -> dict[str, Any]:
-        await self._send_command({f"P{pump}next": 1})
-        return {}
-
-    async def set_blower(self, blower: str, on: bool) -> dict[str, Any]:
-        key = f"Bl{blower}next" if blower == "1" else f"BL{blower}next"
-        await self._send_command({key: 1})
-        return {}
-
-    async def set_filter(
-        self,
-        state: str | None = None,
-        frequency: int | None = None,
-        duration: int | None = None,
-        suspension: bool | None = None,
-    ) -> dict[str, Any]:
-        if state is not None:
-            await self._send_command({"FLTRboost": 1})
-        settings: dict[str, Any] = {}
-        if frequency is not None:
-            settings["setFF"] = frequency
-        if duration is not None:
-            settings["setFD"] = duration
-        if suspension is not None:
-            settings["setFS"] = suspension
-        if settings:
-            await self._send_command(settings)
-        return {}
-
-    async def set_easymode(self, on: bool) -> dict[str, Any]:
-        _LOGGER.warning("WebSocket: easymode toggle not available in this firmware")
-        return {}
-
-    async def activate_boost(self) -> dict[str, Any]:
-        await self._send_command({"FLTRboost": 1})
-        return {}
-
-    async def activate_spaboy_boost(self) -> dict[str, Any]:
-        await self._send_command({"SBboost": 1})
-        return {}
-
-    async def set_spaboy_orp(self, orp_low: int, orp_high: int) -> dict[str, Any]:
-        await self._send_command({"SBORPhi": orp_high, "SBORPlo": orp_low})
-        return {}
-
-    async def set_sds(self, on: bool) -> dict[str, Any]:
-        await self._send_command({"SDSnext": 1})
-        return {}
-
-    async def set_yess(self, on: bool) -> dict[str, Any]:
-        await self._send_command({"YESSnext": 1})
-        return {}
-
-    async def set_fogger(self, on: bool) -> dict[str, Any]:
-        await self._send_command({"Fgnext": 1})
-        return {}
 
     # ── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -249,15 +179,40 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
         self._supervisor_task = asyncio.create_task(self._supervisor_loop())
 
     async def wait_for_config(self, timeout: float = 5.0) -> bool:
+        """Wait for the first ``sett`` payload, or raise on a screen-only close.
+
+        On YOC 3.2.14+ the spa accepts the WebSocket upgrade then immediately
+        closes it with code 1008 "local screen only", so ``sett`` never
+        arrives. Detecting that here lets setup fall back to the MQTT transport
+        instead of waiting out the whole timeout.
+        """
+        config_wait = asyncio.ensure_future(self._config_ready.wait())
+        screen_wait = asyncio.ensure_future(self._screen_only.wait())
         try:
-            await asyncio.wait_for(self._config_ready.wait(), timeout=timeout)
-            return True
-        except asyncio.TimeoutError:
-            _LOGGER.warning(
-                "WebSocket: settings not received within %.0fs — capabilities may use defaults",
-                timeout,
+            await asyncio.wait(
+                {config_wait, screen_wait},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            return False
+        finally:
+            for task in (config_wait, screen_wait):
+                if not task.done():
+                    task.cancel()
+            # Drain the cancellations so neither helper is left pending.
+            await asyncio.gather(config_wait, screen_wait, return_exceptions=True)
+
+        if self._screen_only.is_set():
+            raise ArcticSpaLocalScreenOnlyError(
+                "Spa closed the WebSocket with code "
+                f"{_WS_CLOSE_LOCAL_SCREEN_ONLY} (local screen only)"
+            )
+        if self._config_ready.is_set():
+            return True
+        _LOGGER.warning(
+            "WebSocket: settings not received within %.0fs — capabilities may use defaults",
+            timeout,
+        )
+        return False
 
     async def stop(self) -> None:
         self._running = False
@@ -295,9 +250,18 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
         # Send initial query to trigger full state dump
         await self._ws.send_json({"query": 0})
         self._reader_task = asyncio.create_task(self._reader_loop())
+        self._query_task = asyncio.create_task(self._query_loop())
         _LOGGER.debug("WebSocket: connected to %s:%d", self._host, _WS_PORT)
 
     async def _close(self) -> None:
+        if self._query_task and not self._query_task.done():
+            self._query_task.cancel()
+            # asyncio.wait() rather than `try: await task / except CancelledError`:
+            # it never raises the query task's CancelledError, yet still lets a
+            # cancellation aimed at the caller (e.g. stop() cancelling the
+            # supervisor mid-close) propagate instead of being swallowed.
+            await asyncio.wait({self._query_task})
+        self._query_task = None
         if self._ws and not self._ws.closed:
             await self._ws.close()
         self._ws = None
@@ -379,6 +343,28 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
             )
             self._host = old_host
 
+    async def _query_loop(self) -> None:
+        """Periodically request a fresh state dump from the spa.
+
+        The spa publishes "live" mainly when values change, and WebSocket
+        ping/pong frames never surface from receive(), so an idle but healthy
+        connection would otherwise trip _RECEIVE_TIMEOUT (jkol/ha-arctic-spas#3).
+        """
+        while self._running:
+            await asyncio.sleep(_WS_QUERY_INTERVAL)
+            ws = self._ws
+            if ws is None or ws.closed:
+                return
+            try:
+                await ws.send_json({"query": 0})
+            except (aiohttp.ClientError, ConnectionError, RuntimeError) as err:
+                # Transport is closing; the reader loop / supervisor handle the
+                # reconnect and already log it at WARNING. ConnectionError covers
+                # the builtin ConnectionResetError older aiohttp raises here.
+                _LOGGER.debug("WebSocket: periodic state query failed: %s", err)
+                return
+            _LOGGER.debug("WebSocket: periodic state query sent")
+
     async def _reader_loop(self) -> None:
         assert self._ws is not None
         while not self._ws.closed:
@@ -400,64 +386,36 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
                     continue
                 self._dispatch(data)
             elif msg.type in (
+                aiohttp.WSMsgType.CLOSE,
                 aiohttp.WSMsgType.CLOSED,
                 aiohttp.WSMsgType.CLOSING,
                 aiohttp.WSMsgType.ERROR,
             ):
+                self._note_close(msg)
                 break
 
-    def _dispatch(self, data: dict[str, Any]) -> None:
-        # Direct topic+data format: {"action": "publish", "topic": ..., "data": ...}
-        if data.get("action") == "publish" and "topic" in data and "data" in data:
-            topic = data["topic"]
-            payload = data["data"]
-            self._handle_topic(topic, payload)
-            return
+    def _note_close(self, msg: aiohttp.WSMessage) -> None:
+        """Detect the YOC 3.2.14+ "local screen only" rejection on close.
 
-        # Wrapped diagnostic message
-        if data.get("type") == "text" and "message" in data:
-            try:
-                inner = json.loads(data["message"])
-                if inner.get("action") == "publish":
-                    self._handle_topic(inner.get("topic", ""), inner.get("data", {}))
-            except (ValueError, TypeError):
-                pass
-            return
+        The spa accepts the upgrade then closes with code 1008 and reason
+        "local screen only" for every client that is not its own touchscreen.
+        We only treat it as a rejection when no telemetry has arrived yet (an
+        immediate close), and log the reason once rather than on every retry.
+        """
+        close_code = self._ws.close_code if self._ws is not None else None
+        reason = msg.extra if msg.type == aiohttp.WSMsgType.CLOSE else None
 
-        # RTC clock message — ignore
-        if "RTC" in data:
-            return
-
-    def _handle_topic(self, topic: str, payload: dict[str, Any]) -> None:
-        if topic == "live":
-            new_data = normalise_native_live(payload)
-            self._state.update(new_data)
-            if not self._first_live_received.is_set():
-                self._first_live_received.set()
-            if self._on_update:
-                self._on_update(self._state.copy())
-
-        elif topic == "sett":
-            self._settings = payload.copy()
-            normalise_native_sett(payload, self._state)
-            if not self._config_ready.is_set():
-                self._config_ready.set()
-            if self._on_update:
-                self._on_update(self._state.copy())
-
-        elif topic == "const":
-            self._config = payload.copy()
-
-        elif topic == "error":
-            normalise_native_error(payload, self._state)
-            if self._on_update:
-                self._on_update(self._state.copy())
-
-        elif topic == "status":
-            # Status flags — log but don't push unless we add status sensors
-            _LOGGER.debug("WebSocket: status topic received")
-
-        elif topic == "diagnostic":
-            _LOGGER.debug("WebSocket: diagnostic: %s", payload)
+        is_screen_only = close_code == _WS_CLOSE_LOCAL_SCREEN_ONLY or (
+            isinstance(reason, str) and "local screen only" in reason.lower()
+        )
+        if is_screen_only and not self._first_live_received.is_set():
+            if not self._screen_only.is_set():
+                _LOGGER.warning(
+                    "WebSocket: spa rejected the connection (close code %s, reason %r) — "
+                    "firmware restricts port %d to the on-board touchscreen; falling back "
+                    "to the local MQTT broker",
+                    close_code, reason, _WS_PORT,
+                )
+            self._screen_only.set()
 
 
