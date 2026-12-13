@@ -12,10 +12,14 @@ from custom_components.arctic_spas.const import (
     CONF_CLOUD_PASSWORD,
     CONF_CLOUD_SPA_ID,
     CONF_LOCAL_HOST,
+    CONF_LOCAL_TRANSPORT,
     CONF_MODE,
     DOMAIN,
     ConnectionMode,
+    LocalTransport,
 )
+
+PATCH_DETECT = "custom_components.arctic_spas.config_flow.async_detect_local_transport"
 
 MOCK_HOST = "192.168.1.100"
 MOCK_EMAIL = "test@example.com"
@@ -123,6 +127,47 @@ async def test_direct_timeout(hass):
         "custom_components.arctic_spas.config_flow.async_get_clientsession"
     ) as mock_session:
         mock_session.return_value.ws_connect = AsyncMock(side_effect=TimeoutError())
+        result = await _init_flow(hass)
+        result = await _pick_direct(hass, result["flow_id"])
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_LOCAL_HOST: MOCK_HOST},
+        )
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_direct_successful_setup_stores_ws_transport(hass):
+    with patch(PATCH_DETECT, new_callable=AsyncMock, return_value=LocalTransport.WS):
+        result = await _init_flow(hass)
+        result = await _pick_direct(hass, result["flow_id"])
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_LOCAL_HOST: MOCK_HOST},
+        )
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_LOCAL_TRANSPORT] == LocalTransport.WS
+
+
+async def test_direct_successful_setup_stores_mqtt_transport(hass):
+    """New firmware (YOC 3.2.14+) onboards straight onto the MQTT transport."""
+    with patch(PATCH_DETECT, new_callable=AsyncMock, return_value=LocalTransport.MQTT):
+        result = await _init_flow(hass)
+        result = await _pick_direct(hass, result["flow_id"])
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_LOCAL_HOST: MOCK_HOST},
+        )
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_MODE] == ConnectionMode.DIRECT
+    assert result["data"][CONF_LOCAL_TRANSPORT] == LocalTransport.MQTT
+
+
+async def test_direct_no_transport_reachable_cannot_connect(hass):
+    with patch(PATCH_DETECT, new_callable=AsyncMock, return_value=None):
         result = await _init_flow(hass)
         result = await _pick_direct(hass, result["flow_id"])
         result = await hass.config_entries.flow.async_configure(

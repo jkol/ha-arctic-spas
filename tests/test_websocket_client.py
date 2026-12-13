@@ -11,7 +11,10 @@ import aiohttp
 import pytest
 
 from custom_components.arctic_spas import websocket_client as ws_module
-from custom_components.arctic_spas.api import ArcticSpaApiError
+from custom_components.arctic_spas.api import (
+    ArcticSpaApiError,
+    ArcticSpaLocalScreenOnlyError,
+)
 from custom_components.arctic_spas.websocket_client import (
     ArcticSpaWebSocketClient,
     _normalise_mac,
@@ -732,3 +735,80 @@ async def test_silent_spa_still_trips_receive_timeout(
         for r in caplog.records
     )
     assert fake_transport.sockets[0].send_json.await_args_list == [call(_QUERY)]
+
+
+# ── "local screen only" rejection (YOC 3.2.14+) ──────────────────────────────
+
+
+def _close_msg(reason: str | None = None) -> MagicMock:
+    msg = MagicMock()
+    msg.type = aiohttp.WSMsgType.CLOSE
+    msg.extra = reason
+    return msg
+
+
+def test_note_close_detects_screen_only_by_code(client, caplog):
+    caplog.set_level(logging.WARNING, logger=ws_module.__name__)
+    client._ws = MagicMock()
+    client._ws.close_code = 1008
+
+    client._note_close(_close_msg())
+
+    assert client._screen_only.is_set()
+    warnings = [r for r in caplog.records if "rejected the connection" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_note_close_detects_screen_only_by_reason(client):
+    client._ws = MagicMock()
+    client._ws.close_code = 1000  # not the 1008 code, but the reason is explicit
+    client._note_close(_close_msg("Local Screen Only"))
+    assert client._screen_only.is_set()
+
+
+def test_note_close_logs_only_once(client, caplog):
+    caplog.set_level(logging.WARNING, logger=ws_module.__name__)
+    client._ws = MagicMock()
+    client._ws.close_code = 1008
+
+    client._note_close(_close_msg())
+    client._note_close(_close_msg())  # a later retry must not re-log
+
+    warnings = [r for r in caplog.records if "rejected the connection" in r.getMessage()]
+    assert len(warnings) == 1
+    assert client._screen_only.is_set()
+
+
+def test_note_close_ignored_after_data_received(client):
+    """A 1008 close after telemetry flowed is an ordinary disconnect, not a rejection."""
+    client._first_live_received.set()
+    client._ws = MagicMock()
+    client._ws.close_code = 1008
+    client._note_close(_close_msg("local screen only"))
+    assert not client._screen_only.is_set()
+
+
+def test_note_close_normal_close_is_not_screen_only(client):
+    client._ws = MagicMock()
+    client._ws.close_code = 1000
+    client._note_close(MagicMock(type=aiohttp.WSMsgType.CLOSED, extra=None))
+    assert not client._screen_only.is_set()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_config_raises_on_screen_only(client):
+    client._screen_only.set()
+    with pytest.raises(ArcticSpaLocalScreenOnlyError):
+        await client.wait_for_config(timeout=0.1)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_config_returns_true_when_config_ready(client):
+    client._config_ready.set()
+    assert await client.wait_for_config(timeout=0.1) is True
+
+
+@pytest.mark.asyncio
+async def test_wait_for_config_returns_false_on_timeout(client):
+    assert await client.wait_for_config(timeout=0.02) is False
+    assert not client._screen_only.is_set()
