@@ -10,11 +10,13 @@ from unittest.mock import AsyncMock, MagicMock, call
 import aiohttp
 import pytest
 
+from custom_components.arctic_spas import native_protocol as np_module
 from custom_components.arctic_spas import websocket_client as ws_module
 from custom_components.arctic_spas.api import (
     ArcticSpaApiError,
     ArcticSpaLocalScreenOnlyError,
 )
+from custom_components.arctic_spas.const import PUMP1_STATES, PUMP_STATES
 from custom_components.arctic_spas.websocket_client import (
     ArcticSpaWebSocketClient,
     _normalise_mac,
@@ -812,3 +814,116 @@ async def test_wait_for_config_returns_true_when_config_ready(client):
 async def test_wait_for_config_returns_false_on_timeout(client):
     assert await client.wait_for_config(timeout=0.02) is False
     assert not client._screen_only.is_set()
+
+
+# ── Pump speed stepping (set_pump reaches the requested speed) ───────────────
+#
+# Pump 1 is 3-speed and its controller cycles off -> low -> high -> off; a
+# single {"P1next": 1} pulse advances it one position. set_pump must keep
+# pulsing until the live state reaches the requested speed (jkol#?), without
+# overshooting. These drive the shared stepper via the native mixin's
+# _send_command, using a fake that advances the live speed as each pulse lands.
+
+
+@pytest.fixture
+def fast_pump_steps(monkeypatch):
+    """Shrink the step timeout/poll so a non-confirming pulse fails fast."""
+    monkeypatch.setattr(np_module, "_PUMP_STEP_TIMEOUT", 0.05)
+    monkeypatch.setattr(np_module, "_PUMP_POLL_INTERVAL", 0.005)
+
+
+def _wire_pump_stepper(client, pump, ring, *, advance=True):
+    """Replace _send_command with a fake recording pulses.
+
+    When ``advance`` is set (the spa is healthy), each pulse steps the live
+    speed one position along ``ring`` so the stepper's _await_change sees it.
+    """
+    key = f"pump{pump}"
+    pulses: list[dict] = []
+
+    async def _send(payload):
+        pulses.append(payload)
+        if advance:
+            cur = client._state.get(key)
+            if cur in ring:
+                client._state[key] = ring[(ring.index(cur) + 1) % len(ring)]
+
+    client._send_command = _send
+    return pulses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start, target, expected_pulses",
+    [
+        ("off", "high", 2),   # off -> low -> high
+        ("low", "off", 2),    # low -> high -> off
+        ("high", "off", 1),
+        ("off", "low", 1),
+        ("low", "high", 1),
+    ],
+)
+async def test_set_pump1_steps_to_target(
+    client, fast_pump_steps, start, target, expected_pulses
+):
+    client._state["pump1"] = start
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES)
+
+    await client.set_pump("1", target)
+
+    assert pulses == [{"P1next": 1}] * expected_pulses
+    assert client._state["pump1"] == target
+
+
+@pytest.mark.asyncio
+async def test_set_pump1_already_at_target_sends_nothing(client, fast_pump_steps):
+    client._state["pump1"] = "high"
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES)
+
+    await client.set_pump("1", "high")
+
+    assert pulses == []
+    assert client._state["pump1"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_set_pump1_unknown_current_sends_single_pulse(client, fast_pump_steps):
+    # No pump1 in state yet — legacy best-effort single pulse.
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES)
+
+    await client.set_pump("1", "high")
+
+    assert pulses == [{"P1next": 1}]
+
+
+@pytest.mark.asyncio
+async def test_set_pump1_stops_when_pulse_never_confirms(
+    client, fast_pump_steps, caplog
+):
+    # Spa never reflects the pulse: one pulse, a warning, and no runaway.
+    client._state["pump1"] = "off"
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES, advance=False)
+
+    with caplog.at_level(logging.WARNING, logger=np_module.__name__):
+        await client.set_pump("1", "high")
+
+    assert pulses == [{"P1next": 1}]
+    assert client._state["pump1"] == "off"
+    assert any("did not advance" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start, expected_pulses",
+    [("off", 1), ("high", 0)],
+)
+async def test_set_pump2_two_speed_toggle(
+    client, fast_pump_steps, start, expected_pulses
+):
+    client._state["pump2"] = start
+    pulses = _wire_pump_stepper(client, "2", PUMP_STATES)
+
+    await client.set_pump("2", "high")
+
+    assert pulses == [{"P2next": 1}] * expected_pulses
+    assert client._state["pump2"] == "high"

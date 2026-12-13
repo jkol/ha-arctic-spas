@@ -22,6 +22,7 @@ import aiomqtt
 from homeassistant.util.ssl import get_default_context
 
 from .api import ArcticSpaApiError, ArcticSpaClientBase
+from .native_protocol import step_pump_to
 from .spa_data import (
     normalise_native_error,
     normalise_native_live,
@@ -109,7 +110,12 @@ class ArcticSpaCloudClient(ArcticSpaClientBase):
         return {}
 
     async def set_pump(self, pump: str, state: str) -> dict[str, Any]:
-        await self._publish_command({f"P{pump}next": 1})
+        await step_pump_to(
+            pump,
+            state,
+            get_current=lambda: self._state.get(f"pump{pump}"),
+            send_pulse=lambda: self._publish_command({f"P{pump}next": 1}),
+        )
         return {}
 
     async def set_blower(self, blower: str, on: bool) -> dict[str, Any]:

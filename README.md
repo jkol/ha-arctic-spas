@@ -147,6 +147,7 @@ segments:
 - Commands use the same JSON as the WebSocket on either transport. Over the MQTT bridge, command delivery has so far been verified for lights only
 - On connect, sends `{"query": 0}` to trigger a full state dump; the spa then pushes `live` updates as values change
 - Commands are JSON sent on the same connection (e.g. `{"P1next": 1}`, `{"setTSP": 102}`)
+- `{"P1next": 1}` advances Pump 1 by one position in its cycle (off → low → high → off); it does not set a speed directly. Selecting a Pump 1 speed therefore sends as many pulses as needed, confirming each step from the spa's live state, and does nothing if the pump is already at that speed. The same applies in Cloud mode
 - Reconnects automatically with exponential backoff (5 s → 10 s → 30 s → 60 s → 120 s), on either transport
 - A 30 s WebSocket ping (or the 60 s MQTT keepalive) detects dead links. The spa pushes live updates mainly when values change, so an idle spa can be quiet for minutes; the integration therefore sends `{"query": 0}` every 60 s to request a full state snapshot
 - If no application message is received for 90 s (WebSocket pings and MQTT keepalives do not count) the connection is dropped and reconnected
@@ -189,6 +190,10 @@ segments:
 
 ### Pump 1 shows "Off" while running on Low
 - This was a pump state mapping bug, fixed in 0.3.7
+
+### Pump 1 briefly passes through another speed
+- The controller only cycles Pump 1 off → low → high → off, so reaching some speeds means passing through another one. Selecting High from Off briefly runs the pump on Low first, and selecting Off from Low briefly runs it on High first. This is the spa's own cycle order and is handled automatically
+- Before 0.4.1, a speed change sent a single step, so Off → High stopped at Low and Low → Off stopped at High; selecting the speed again was needed. This is fixed in 0.4.1
 
 ### Optional entities not appearing (pH, ORP, blowers, power, etc.)
 - Entities are only created when the spa's `sett` topic reports the hardware as present

@@ -22,8 +22,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
+from .const import PUMP1_STATES, PUMP_STATES
 from .spa_data import (
     normalise_native_error,
     normalise_native_live,
@@ -31,6 +32,85 @@ from .spa_data import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long to wait for a pulse to be reflected in the live state before giving
+# up on the next step. The spa pushes a "live" frame on change within ~1s in
+# practice; this is a generous ceiling. Read at call time so tests can patch it.
+_PUMP_STEP_TIMEOUT = 6.0
+# How often to re-read the live state while waiting for a pulse to land.
+_PUMP_POLL_INTERVAL = 0.2
+
+
+async def _await_change(
+    get_current: Callable[[], str | None],
+    *,
+    prev: str | None,
+    timeout: float,
+) -> bool:
+    """Poll ``get_current()`` until it differs from ``prev`` or ``timeout`` elapses.
+
+    Returns ``True`` as soon as the value changes, ``False`` on timeout.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        if get_current() != prev:
+            return True
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(_PUMP_POLL_INTERVAL)
+
+
+async def step_pump_to(
+    pump: str,
+    target: str,
+    *,
+    get_current: Callable[[], str | None],
+    send_pulse: Callable[[], Awaitable[Any]],
+    step_timeout: float | None = None,
+) -> None:
+    """Pulse a pump's ``next`` command until it reaches ``target``.
+
+    Pump 1 is 3-speed and its controller cycles ``off -> low -> high -> off``;
+    pumps 2-5 are 2-speed and cycle ``off -> high -> off``. A single
+    ``{"P{n}next": 1}`` pulse advances the pump exactly one position in that
+    ring, so reaching an arbitrary target can take more than one pulse (e.g.
+    off -> high on pump 1). This confirm-then-step loop re-reads the live state
+    after each pulse so it never overshoots and is idempotent.
+
+    ``get_current`` returns the live normalised speed ("off"/"low"/"high"), or
+    ``None`` if it is not yet known. ``send_pulse`` sends one ``next`` pulse.
+    """
+    if step_timeout is None:
+        step_timeout = _PUMP_STEP_TIMEOUT
+
+    ring = PUMP1_STATES if pump == "1" else PUMP_STATES
+    target = target.lower()
+    if target not in ring:
+        _LOGGER.warning("Pump %s: ignoring unknown target state %r", pump, target)
+        return
+
+    # At most len(ring) iterations: reaching any target needs len(ring) - 1
+    # steps, and the loop exits early once the target is reached. The extra
+    # iteration is a safety margin that still cannot overshoot (each pass
+    # re-reads the current speed and stops before pulsing when already there).
+    for _ in range(len(ring)):
+        current = get_current()
+        if current is None or current not in ring:
+            # Unknown current speed — fall back to the legacy best-effort single
+            # pulse and stop, rather than risk looping on a value we can't track.
+            await send_pulse()
+            return
+        if current == target:
+            return
+        await send_pulse()
+        advanced = await _await_change(get_current, prev=current, timeout=step_timeout)
+        if not advanced:
+            _LOGGER.warning(
+                "Pump %s did not advance from %s within %.0fs; stopping",
+                pump, current, step_timeout,
+            )
+            return
 
 
 class NativeProtocolMixin:
@@ -95,7 +175,12 @@ class NativeProtocolMixin:
         return {}
 
     async def set_pump(self, pump: str, state: str) -> dict[str, Any]:
-        await self._send_command({f"P{pump}next": 1})
+        await step_pump_to(
+            pump,
+            state,
+            get_current=lambda: self._state.get(f"pump{pump}"),
+            send_pulse=lambda: self._send_command({f"P{pump}next": 1}),
+        )
         return {}
 
     async def set_blower(self, blower: str, on: bool) -> dict[str, Any]:

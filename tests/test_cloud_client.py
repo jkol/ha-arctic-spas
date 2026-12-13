@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.arctic_spas import native_protocol as np_module
 from custom_components.arctic_spas.api import ArcticSpaApiError
 from custom_components.arctic_spas.cloud_client import (
     ArcticSpaCloudClient,
     ArcticSpaCloudAuthError,
 )
+from custom_components.arctic_spas.const import PUMP1_STATES, PUMP_STATES
 
 
 @pytest.fixture
@@ -357,3 +360,108 @@ def test_get_config_returns_copy(client):
     config = client.get_config()
     config["maxTemp"] = 0
     assert client._config["maxTemp"] == 104
+
+
+# ── Pump speed stepping (set_pump reaches the requested speed) ───────────────
+#
+# Cloud uses the same shared stepper as the local transports, driven through
+# its own _publish_command + self._state. Pump 1 cycles off -> low -> high ->
+# off, so reaching an arbitrary speed can take more than one pulse.
+
+
+@pytest.fixture
+def fast_pump_steps(monkeypatch):
+    monkeypatch.setattr(np_module, "_PUMP_STEP_TIMEOUT", 0.05)
+    monkeypatch.setattr(np_module, "_PUMP_POLL_INTERVAL", 0.005)
+
+
+def _wire_pump_stepper(client, pump, ring, *, advance=True):
+    """Replace _publish_command with a fake recording pulses that, when the spa
+    is healthy, advances the live speed one position along ``ring`` per pulse."""
+    key = f"pump{pump}"
+    pulses: list[dict] = []
+
+    async def _publish(payload):
+        pulses.append(payload)
+        if advance:
+            cur = client._state.get(key)
+            if cur in ring:
+                client._state[key] = ring[(ring.index(cur) + 1) % len(ring)]
+
+    client._publish_command = _publish
+    return pulses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start, target, expected_pulses",
+    [
+        ("off", "high", 2),   # off -> low -> high
+        ("low", "off", 2),    # low -> high -> off
+        ("high", "off", 1),
+        ("off", "low", 1),
+        ("low", "high", 1),
+    ],
+)
+async def test_set_pump1_steps_to_target(
+    client, fast_pump_steps, start, target, expected_pulses
+):
+    client._state["pump1"] = start
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES)
+
+    await client.set_pump("1", target)
+
+    assert pulses == [{"P1next": 1}] * expected_pulses
+    assert client._state["pump1"] == target
+
+
+@pytest.mark.asyncio
+async def test_set_pump1_already_at_target_sends_nothing(client, fast_pump_steps):
+    client._state["pump1"] = "low"
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES)
+
+    await client.set_pump("1", "low")
+
+    assert pulses == []
+    assert client._state["pump1"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_set_pump1_unknown_current_sends_single_pulse(client, fast_pump_steps):
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES)
+
+    await client.set_pump("1", "high")
+
+    assert pulses == [{"P1next": 1}]
+
+
+@pytest.mark.asyncio
+async def test_set_pump1_stops_when_pulse_never_confirms(
+    client, fast_pump_steps, caplog
+):
+    client._state["pump1"] = "off"
+    pulses = _wire_pump_stepper(client, "1", PUMP1_STATES, advance=False)
+
+    with caplog.at_level(logging.WARNING, logger=np_module.__name__):
+        await client.set_pump("1", "high")
+
+    assert pulses == [{"P1next": 1}]
+    assert client._state["pump1"] == "off"
+    assert any("did not advance" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start, expected_pulses",
+    [("off", 1), ("high", 0)],
+)
+async def test_set_pump2_two_speed_toggle(
+    client, fast_pump_steps, start, expected_pulses
+):
+    client._state["pump2"] = start
+    pulses = _wire_pump_stepper(client, "2", PUMP_STATES)
+
+    await client.set_pump("2", "high")
+
+    assert pulses == [{"P2next": 1}] * expected_pulses
+    assert client._state["pump2"] == "high"
