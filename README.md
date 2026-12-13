@@ -15,13 +15,13 @@ A HACS-compatible Home Assistant integration for [Arctic Spas](https://www.arcti
 |---|---|---|
 | **Climate** | Water temperature control | Set target temp; current temp display |
 | **Binary Sensor** | Connected, Problem, Exhaust fan, Economy mode | Problem = any active error code (diagnostic) |
-| **Sensor** | Water temp, setpoint, pH, ORP (chlorine), filter status, heater state, power consumption, error codes | pH & ORP require Spa Boy® |
+| **Sensor** | Water temp, setpoint, pH, ORP (chlorine), filter status, heater state, power consumption, error codes | pH and ORP appear when the spa reports them |
 | **Switch** | Lights, Filter suspension, Pumps 2–5, Blowers 1–2, SDS, YESS, Fogger | Optional hardware only shown if present |
 | **Select** | Pump 1 speed, SpaBoy CL range | off / low / high |
 | **Button** | Filter boost, SpaBoy boost, Easy Mode | |
 | **Number** | Filter frequency, Filter duration | Schedule configuration |
 
-Optional features (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are only exposed when present in your spa's configuration. Easy Mode and Filter Suspension are Cloud-only.
+Optional controls (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are only exposed when present in your spa's configuration. Easy Mode and Filter Suspension are Cloud-only.
 
 ## Requirements
 
@@ -90,7 +90,7 @@ A DHCP reservation is recommended for Direct mode so the spa's IP doesn't change
 
 ## Dashboard
 
-The water chemistry sensors work well as gauge cards. Requires Spa Boy®.
+The water chemistry sensors work well as gauge cards.
 
 ### pH Level
 
@@ -196,8 +196,8 @@ segments:
 - Before 0.4.1, a speed change sent a single step, so Off → High stopped at Low and Low → Off stopped at High; selecting the speed again was needed. This is fixed in 0.4.1
 
 ### Optional entities not appearing (pH, ORP, blowers, power, etc.)
-- Entities are only created when the spa's `sett` topic reports the hardware as present
-- Spa Boy® is required for pH and ORP sensors
+- Starting in 0.4.2, Home Assistant shows each pH and ORP reading and status as soon as the spa sends it, even if the API shows `spaboy_connected: false`. If the spa reports Spa Boy® as installed, Home Assistant still creates all four sensors at startup. See [issue #5](https://github.com/jkol/ha-arctic-spas/issues/5).
+- Spa Boy® Boost, CL Range and other optional hardware controls still require the spa to report the hardware in its `sett` topic
 - Easy Mode and Filter Suspension are Cloud-only — they will not appear in Direct mode
 - Power and heater state sensors require the spa to report a CT clamp value
 
