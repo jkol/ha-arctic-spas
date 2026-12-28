@@ -58,5 +58,29 @@
     "abort": {
       "already_configured": "This Arctic Spas hot tub is already configured."
     }
+  },
+  "entity": {
+    "sensor": {
+      "spaboy_generation_state": {
+        "name": "SpaBoy Generation State",
+        "state": {
+          "idle": "Idle",
+          "startup": "Starting",
+          "startup_response": "Waiting for startup response",
+          "auto_wait": "Automatic • Waiting",
+          "auto_start": "Automatic • Starting",
+          "auto_start_response": "Automatic • Waiting for start response",
+          "auto_generate": "Automatic • Generating",
+          "manual_start": "Manual • Starting",
+          "manual_start_response": "Manual • Waiting for start response",
+          "manual_generate": "Manual • Generating",
+          "manual_wait": "Manual • Waiting",
+          "suspend_response": "Waiting for suspension response",
+          "suspended": "Suspended",
+          "boost_response": "Waiting for boost response",
+          "boosted": "Boosted"
+        }
+      }
+    }
   }
 }

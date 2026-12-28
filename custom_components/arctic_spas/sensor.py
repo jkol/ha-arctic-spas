@@ -13,7 +13,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -22,7 +22,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .coordinator import ArcticSpaCoordinator
 from .entity_base import device_info
-from .spa_data import SpaCapabilities
+from .spa_data import SPABOY_GENERATION_STATES, SpaCapabilities
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -32,6 +32,54 @@ class ArcticSpaSensorDescription(SensorEntityDescription):
     # None = always create; callable returns True when the entity should be created.
     capabilities_check: Callable[[SpaCapabilities], bool] | None = None
 
+
+CHEMISTRY_SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
+    ArcticSpaSensorDescription(
+        key="ph",
+        name="Spa pH Level",
+        device_class=SensorDeviceClass.PH,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=None,
+        suggested_display_precision=2,
+        icon="mdi:ph",
+    ),
+    ArcticSpaSensorDescription(
+        key="ph_status",
+        name="pH Status",
+        device_class=SensorDeviceClass.ENUM,
+        options=["low", "caution_low", "ok", "caution_high", "high"],
+    ),
+    ArcticSpaSensorDescription(
+        key="orp",
+        name="Spa Chlorine Level",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="mV",
+        icon="mdi:lightning-bolt",
+    ),
+    ArcticSpaSensorDescription(
+        key="orp_status",
+        name="ORP Status",
+        device_class=SensorDeviceClass.ENUM,
+        options=["low", "caution_low", "ok", "caution_high", "high"],
+    ),
+    ArcticSpaSensorDescription(
+        key="spaboy_generation_state",
+        name="SpaBoy Generation State",
+        translation_key="spaboy_generation_state",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(SPABOY_GENERATION_STATES.values()),
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:flask-outline",
+    ),
+    ArcticSpaSensorDescription(
+        key="spaboy_electrode_life",
+        name="SpaBoy Electrode Life",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        icon="mdi:battery-heart-outline",
+    ),
+)
 
 SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
     ArcticSpaSensorDescription(
@@ -47,55 +95,6 @@ SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
-    ),
-    ArcticSpaSensorDescription(
-        key="ph",
-        name="Spa pH Level",
-        device_class=SensorDeviceClass.PH,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=None,
-        suggested_display_precision=2,
-        icon="mdi:ph",
-        capabilities_check=lambda caps: caps.spaboy,
-    ),
-    ArcticSpaSensorDescription(
-        key="ph_status",
-        name="pH Status",
-        device_class=SensorDeviceClass.ENUM,
-        options=["low", "caution_low", "ok", "caution_high", "high"],
-        capabilities_check=lambda caps: caps.spaboy,
-    ),
-    ArcticSpaSensorDescription(
-        key="orp",
-        name="Spa Chlorine Level",
-        device_class=SensorDeviceClass.VOLTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement="mV",
-        icon="mdi:lightning-bolt",
-        capabilities_check=lambda caps: caps.spaboy,
-    ),
-    ArcticSpaSensorDescription(
-        key="orp_status",
-        name="ORP Status",
-        device_class=SensorDeviceClass.ENUM,
-        options=["low", "caution_low", "ok", "caution_high", "high"],
-        capabilities_check=lambda caps: caps.spaboy,
-    ),
-    ArcticSpaSensorDescription(
-        key="electrode_wear",
-        name="SpaBoy Electrode Wear",
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement="%",
-        icon="mdi:battery",
-        capabilities_check=lambda caps: caps.has_spaboy_diagnostics,
-    ),
-    ArcticSpaSensorDescription(
-        key="electrode_wear_status",
-        name="SpaBoy Electrode Wear Status",
-        device_class=SensorDeviceClass.ENUM,
-        options=["good", "ok", "fair", "low", "critical"],
-        icon="mdi:battery-alert",
-        capabilities_check=lambda caps: caps.has_spaboy_diagnostics,
     ),
     ArcticSpaSensorDescription(
         key="electrode_mah",
@@ -227,6 +226,11 @@ SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
 )
 
 
+def _spaboy_present(data: dict[str, Any]) -> bool:
+    """Prefer the module link over configuration when the spa reports both."""
+    return data.get("spaboy_connected", data.get("spaboy_configured")) is True
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -240,6 +244,34 @@ async def async_setup_entry(
         for desc in SENSORS
         if desc.capabilities_check is None or desc.capabilities_check(caps)
     ]
+
+    # Some spas report live chemistry without advertising Spa Boy in cfgSB
+    # (issue #5). Settings can arrive before the first live reading.
+    pending = {desc.key: desc for desc in CHEMISTRY_SENSORS}
+
+    def _new_chemistry_sensors() -> list[ArcticSpaSensor]:
+        data = coordinator.data or {}
+        found = []
+        for key in pending:
+            supported = caps.spaboy
+            if key == "spaboy_electrode_life":
+                # A placeholder wear value alone cannot prove a cell is installed.
+                if not _spaboy_present(data):
+                    continue
+                supported = data.get("spaboy_electrode_measuring") is True
+            if supported or data.get(key) is not None:
+                found.append(key)
+        return [ArcticSpaSensor(coordinator, entry, pending.pop(key)) for key in found]
+
+    entities.extend(_new_chemistry_sensors())
+    if pending:
+        @callback
+        def _discover_chemistry() -> None:
+            if sensors := _new_chemistry_sensors():
+                async_add_entities(sensors)
+
+        entry.async_on_unload(coordinator.async_add_listener(_discover_chemistry))
+
     if caps.has_power_sensor:
         entities.append(ArcticSpaEnergySensor(coordinator, entry))
     if caps.has_filter_details:
@@ -265,6 +297,24 @@ class ArcticSpaSensor(CoordinatorEntity[ArcticSpaCoordinator], SensorEntity):
         self.entity_description = description
         self._attr_unique_id = f"{entry.entry_id}_{description.key}"
         self._attr_device_info = device_info(entry, coordinator.capabilities)
+
+    @property
+    def available(self) -> bool:
+        data = self.coordinator.data or {}
+        if self.entity_description.key == "spaboy_electrode_life":
+            return super().available and bool(data.get("connected")) and _spaboy_present(data)
+        if self.entity_description.key == "spaboy_generation_state":
+            if data.get("connected") is False or data.get("spaboy_connected") is False:
+                return False
+        return super().available
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        if self.entity_description.key == "spaboy_generation_state":
+            return {"state_code": (self.coordinator.data or {}).get("spaboy_generation_code")}
+        if self.entity_description.key == "spaboy_electrode_life":
+            return {"measuring": (self.coordinator.data or {}).get("spaboy_electrode_measuring")}
+        return None
 
     @property
     def native_value(self) -> Any:

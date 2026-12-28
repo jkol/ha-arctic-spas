@@ -10,6 +10,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import ArcticSpaApiError, ArcticSpaClientBase
 from .const import DOMAIN
+from .economy import EconomyControl
 from .spa_data import SpaCapabilities
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ class ArcticSpaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.client = client
         self.capabilities = SpaCapabilities()
+        self.economy: EconomyControl | None = None
 
     async def async_request_refresh_delayed(self, delay: float = 1.0) -> None:
         await asyncio.sleep(delay)

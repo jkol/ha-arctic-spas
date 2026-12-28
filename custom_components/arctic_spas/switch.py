@@ -4,21 +4,36 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
+import aiohttp
+import aiomqtt
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import ArcticSpaApiError, ArcticSpaClientBase
 from .const import DOMAIN
 from .coordinator import ArcticSpaCoordinator
+from .economy import EconomyControl
 from .entity_base import device_info
-from .spa_data import SpaCapabilities
+from .spa_data import SpaCapabilities, ez_mode_state
 
 _LOGGER = logging.getLogger(__name__)
+
+_ECONOMY_SWITCHES = {
+    "PeakHeater": ("Peak heating", "mdi:water-boiler"),
+    "MidPeakHeater": ("Mid-peak heating", "mdi:water-boiler"),
+    "PeakFilter": ("Peak filtration", "mdi:filter"),
+    "MidPeakFilter": ("Mid-peak filtration", "mdi:filter"),
+    "PeakOzone": ("Peak ozone", "mdi:molecule"),
+    "MidPeakOzone": ("Mid-peak ozone", "mdi:molecule"),
+}
 
 # Module-level command helpers — used instead of lambdas so these are picklable.
 def _lights_on(c: ArcticSpaClientBase) -> Any: return c.set_lights(True)
@@ -165,12 +180,93 @@ async def async_setup_entry(
     coordinator: ArcticSpaCoordinator = hass.data[DOMAIN][entry.entry_id]
     caps = coordinator.capabilities
 
-    entities = [
+    entities: list[SwitchEntity] = [
         ArcticSpaSwitch(coordinator, entry, desc)
         for desc in SWITCHES
         if desc.capabilities_check is None or desc.capabilities_check(caps)
     ]
+    if caps.has_easymode:
+        entities.append(ArcticSpaEZMode(coordinator, entry))
     async_add_entities(entities)
+    if economy := coordinator.economy:
+        for key in _ECONOMY_SWITCHES:
+            switch = ArcticSpaEconomyPermission(coordinator, entry, economy, key)
+            economy.async_when_supported(
+                entry, partial(async_add_entities, [switch]), permission=key
+            )
+
+
+class ArcticSpaEZMode(CoordinatorEntity[ArcticSpaCoordinator], SwitchEntity):
+    """Control all installed pumps and follow manual speed changes."""
+
+    _attr_has_entity_name = True
+    _attr_name = "EZ Mode"
+    _attr_icon = "mdi:waves-arrow-up"
+
+    def __init__(self, coordinator: ArcticSpaCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_ez_mode"
+        self._attr_device_info = device_info(entry, coordinator.capabilities)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.is_on is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        return ez_mode_state(self.coordinator.data or {})
+
+    async def _set_mode(self, on: bool) -> None:
+        try:
+            await self.coordinator.client.set_easymode(on)
+        except (ArcticSpaApiError, aiohttp.ClientError, aiomqtt.MqttError, OSError) as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_mode(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_mode(False)
+
+
+class ArcticSpaEconomyPermission(CoordinatorEntity[ArcticSpaCoordinator], SwitchEntity):
+    """Permit one type of equipment to operate during an economy period."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator: ArcticSpaCoordinator,
+        entry: ConfigEntry,
+        economy: EconomyControl,
+        key: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self._economy = economy
+        self._key = key
+        self._attr_name, self._attr_icon = _ECONOMY_SWITCHES[key]
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self._attr_device_info = device_info(entry, coordinator.capabilities)
+
+    @property
+    def available(self) -> bool:
+        return (
+            super().available
+            and bool((self.coordinator.data or {}).get("connected"))
+            and self.is_on is not None
+            and self._economy.until is None
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        return (self._economy.settings or {}).get(self._key)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._economy.async_set_permission(self._key, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._economy.async_set_permission(self._key, False)
 
 
 class ArcticSpaSwitch(CoordinatorEntity[ArcticSpaCoordinator], SwitchEntity):

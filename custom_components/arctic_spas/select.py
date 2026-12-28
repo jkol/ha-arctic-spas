@@ -1,4 +1,4 @@
-"""Select entity for Pump 1 (off/low/high)."""
+"""Select entities for pump speed, economy mode and SpaBoy."""
 from __future__ import annotations
 
 import logging
@@ -12,10 +12,19 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .api import ArcticSpaApiError
 from .const import DOMAIN, PUMP1_STATES
 from .coordinator import ArcticSpaCoordinator
+from .economy import EconomyControl
 from .entity_base import device_info
 
 _LOGGER = logging.getLogger(__name__)
 
+_DISABLE_ECONOMY_HOURS = {
+    "Follow schedule": 0,
+    "1 hour": 1,
+    "2 hours": 2,
+    "3 hours": 3,
+    "4 hours": 4,
+    "6 hours": 6,
+}
 
 _CL_PRESETS = {
     "Low":  (545, 555),
@@ -35,6 +44,59 @@ async def async_setup_entry(
     if coordinator.capabilities.spaboy:
         entities.append(ArcticSpaClRangeSelect(coordinator, entry))
     async_add_entities(entities)
+    if economy := coordinator.economy:
+        economy.async_when_supported(
+            entry,
+            lambda: async_add_entities([ArcticSpaDisableEconomy(coordinator, entry, economy)]),
+        )
+
+
+class ArcticSpaDisableEconomy(CoordinatorEntity[ArcticSpaCoordinator], SelectEntity):
+    """Pause the economy schedule for the selected duration."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Disable economy"
+    _attr_icon = "mdi:water-thermometer"
+    _attr_options = list(_DISABLE_ECONOMY_HOURS)
+
+    def __init__(
+        self, coordinator: ArcticSpaCoordinator, entry: ConfigEntry, economy: EconomyControl
+    ) -> None:
+        super().__init__(coordinator)
+        self._economy = economy
+        self._attr_unique_id = f"{entry.entry_id}_disable_economy"
+        self._attr_device_info = device_info(entry, coordinator.capabilities)
+
+    @property
+    def available(self) -> bool:
+        return (
+            super().available
+            and bool((self.coordinator.data or {}).get("connected"))
+            and self._economy.settings is not None
+        )
+
+    @property
+    def current_option(self) -> str | None:
+        if self._economy.until is None:
+            return "Follow schedule"
+        if not self._economy.hours:
+            return None  # Still waiting for confirmation of restoration.
+        return next(
+            key for key, hours in _DISABLE_ECONOMY_HOURS.items()
+            if hours == self._economy.hours
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        if self._economy.until is None:
+            return {}
+        return {
+            "ends_at": self._economy.until.isoformat(),
+            "restore_pending": not self._economy.hours,
+        }
+
+    async def async_select_option(self, option: str) -> None:
+        await self._economy.async_set_hours(_DISABLE_ECONOMY_HOURS[option])
 
 
 class ArcticSpaPump1Select(CoordinatorEntity[ArcticSpaCoordinator], SelectEntity):

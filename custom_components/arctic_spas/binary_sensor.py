@@ -6,10 +6,11 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import ArcticSpaCoordinator
@@ -33,15 +34,29 @@ async def async_setup_entry(
         entities.append(ArcticSpaExhaustSensor(coordinator, entry))
     if caps.has_economy:
         entities.append(ArcticSpaEconomySensor(coordinator, entry))
-    if caps.has_spaboy_diagnostics:
-        entities.append(ArcticSpaOnzenSanitizingSensor(coordinator, entry))
-        entities.append(ArcticSpaOnzenPumpSensor(coordinator, entry))
     if caps.has_rfid:
         entities.append(ArcticSpaRfidSensor(coordinator, entry))
     if caps.has_peak_settings:
         entities.append(ArcticSpaPeakModeSensor(coordinator, entry))
 
     async_add_entities(entities)
+
+    # Some controllers send Spa Boy telemetry even without cfgSB (issue #5).
+    pending = {
+        "spaboy_connected": ArcticSpaSpaBoyConnected,
+        "spaboy_producing": ArcticSpaChlorineProduction,
+    }
+
+    @callback
+    def discover_spaboy() -> None:
+        data = coordinator.data or {}
+        found = [key for key in pending if caps.spaboy or data.get(key) is not None]
+        if found:
+            async_add_entities([pending.pop(key)(coordinator, entry) for key in found])
+
+    discover_spaboy()
+    if pending:
+        entry.async_on_unload(coordinator.async_add_listener(discover_spaboy))
 
 
 class ArcticSpaConnectedSensor(CoordinatorEntity[ArcticSpaCoordinator], BinarySensorEntity):
@@ -135,40 +150,90 @@ class ArcticSpaEconomySensor(CoordinatorEntity[ArcticSpaCoordinator], BinarySens
         return bool((self.coordinator.data or {}).get("economy"))
 
 
-class ArcticSpaOnzenSanitizingSensor(CoordinatorEntity[ArcticSpaCoordinator], BinarySensorEntity):
-    """On when the SpaBoy Onzen sanitizing cycle is actively running."""
+class ArcticSpaSpaBoyConnected(CoordinatorEntity[ArcticSpaCoordinator], BinarySensorEntity):
+    """The Spa Boy module link, separate from HA's connection to the spa."""
 
     _attr_has_entity_name = True
-    _attr_name = "SpaBoy Sanitizing"
+    _attr_name = "SpaBoy Connected"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: ArcticSpaCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_spaboy_connected"
+        self._attr_device_info = device_info(entry, coordinator.capabilities)
+        self._previous = self.is_on
+        self._disconnects = 0
+        self._last_disconnect: str | None = None
+        self._last_reconnect: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return super().available and (self.coordinator.data or {}).get("connected") is not False
+
+    @property
+    def is_on(self) -> bool | None:
+        return (self.coordinator.data or {}).get("spaboy_connected")
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        current = self.is_on if self.available else None
+        if current is False and self._previous is True:
+            self._disconnects += 1
+            self._last_disconnect = dt_util.utcnow().isoformat()
+        elif current is True and self._previous is False:
+            self._last_reconnect = dt_util.utcnow().isoformat()
+        self._previous = current
+        super()._handle_coordinator_update()
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        data = self.coordinator.data or {}
+        return {
+            "disconnects_since_setup": self._disconnects,
+            "last_disconnect": self._last_disconnect,
+            "last_reconnect": self._last_reconnect,
+            "firmware": data.get("spaboy_firmware"),
+            "communication_error": data.get("spaboy_communication_error"),
+            "status_code": data.get("spaboy_status"),
+        }
+
+
+class ArcticSpaChlorineProduction(CoordinatorEntity[ArcticSpaCoordinator], BinarySensorEntity):
+    """Actual chlorine generation, independent of ORP and the boost request."""
+
+    _attr_has_entity_name = True
+    _attr_name = "SpaBoy Chlorine Production"
     _attr_icon = "mdi:flask"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coordinator: ArcticSpaCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_onzen_sanitizing"
+        self._attr_unique_id = f"{entry.entry_id}_spaboy_producing"
         self._attr_device_info = device_info(entry, coordinator.capabilities)
 
     @property
-    def is_on(self) -> bool:
-        return bool((self.coordinator.data or {}).get("onzen_sanitizing"))
-
-
-class ArcticSpaOnzenPumpSensor(CoordinatorEntity[ArcticSpaCoordinator], BinarySensorEntity):
-    """On when the SpaBoy circulation pump is actively running."""
-
-    _attr_has_entity_name = True
-    _attr_name = "SpaBoy Pump"
-    _attr_icon = "mdi:pump"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, coordinator: ArcticSpaCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{entry.entry_id}_onzen_pump"
-        self._attr_device_info = device_info(entry, coordinator.capabilities)
+    def available(self) -> bool:
+        data = self.coordinator.data or {}
+        return (
+            super().available
+            and data.get("connected") is not False
+            and data.get("spaboy_connected") is not False
+        )
 
     @property
-    def is_on(self) -> bool:
-        return bool((self.coordinator.data or {}).get("onzen_pump"))
+    def is_on(self) -> bool | None:
+        return (self.coordinator.data or {}).get("spaboy_producing")
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        data = self.coordinator.data or {}
+        return {
+            "boost_active": data.get("spaboy_boost"),
+            "electrode_voltage_mv": data.get("spaboy_voltage_mv"),
+            "electrode_1_current_ma": data.get("spaboy_current_1_ma"),
+            "electrode_2_current_ma": data.get("spaboy_current_2_ma"),
+        }
 
 
 class ArcticSpaRfidSensor(CoordinatorEntity[ArcticSpaCoordinator], BinarySensorEntity):

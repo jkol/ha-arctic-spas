@@ -8,6 +8,8 @@ CONF_MODE = "mode"
 # Direct mode (local WebSocket)
 CONF_LOCAL_HOST = "local_host"
 CONF_LOCAL_MAC = "local_mac"
+# Which local transport the spa's firmware exposes (auto-detected at setup).
+CONF_LOCAL_TRANSPORT = "local_transport"
 
 # Cloud mode (dealer API + AWS IoT MQTT)
 CONF_CLOUD_EMAIL = "cloud_email"
@@ -21,6 +23,18 @@ class ConnectionMode(StrEnum):
 
     DIRECT = "direct"
     CLOUD = "cloud"
+
+
+class LocalTransport(StrEnum):
+    """Local transport used by Direct mode, auto-detected from the firmware.
+
+    WS   — the port 8765 Customer Portal WebSocket (YOC 3.x through 3.2.13).
+    MQTT — the port 1883 local MQTT broker (YOC 3.2.14+, which restricts the
+           WebSocket to the on-board touchscreen).
+    """
+
+    WS = "ws"
+    MQTT = "mqtt"
 
 
 # Pump states

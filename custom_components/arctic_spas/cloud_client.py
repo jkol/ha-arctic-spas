@@ -22,7 +22,9 @@ import aiomqtt
 from homeassistant.util.ssl import get_default_context
 
 from .api import ArcticSpaApiError, ArcticSpaClientBase
+from .native_protocol import PumpControlMixin
 from .spa_data import (
+    mark_disconnected,
     normalise_native_error,
     normalise_native_live,
     normalise_native_sett,
@@ -43,7 +45,7 @@ class ArcticSpaCloudAuthError(ArcticSpaApiError):
     """Dealer API credentials were rejected."""
 
 
-class ArcticSpaCloudClient(ArcticSpaClientBase):
+class ArcticSpaCloudClient(PumpControlMixin, ArcticSpaClientBase):
     """Cloud client using dealer API auth + AWS IoT MQTT.
 
     Authenticates via the dealer REST API, then connects to the AWS IoT
@@ -65,6 +67,7 @@ class ArcticSpaCloudClient(ArcticSpaClientBase):
 
         self._token: str | None = None
         self._state: dict[str, Any] = {}
+        self._pump_lock = asyncio.Lock()
         self._settings: dict[str, Any] = {}
         self._config: dict[str, Any] = {}
         self._on_update: Callable[[dict[str, Any]], None] | None = None
@@ -108,9 +111,8 @@ class ArcticSpaCloudClient(ArcticSpaClientBase):
         await self._publish_command({"Linext": 1})
         return {}
 
-    async def set_pump(self, pump: str, state: str) -> dict[str, Any]:
+    async def _pulse_pump(self, pump: str) -> None:
         await self._publish_command({f"P{pump}next": 1})
-        return {}
 
     async def set_blower(self, blower: str, on: bool) -> dict[str, Any]:
         key = f"Bl{blower}next" if blower == "1" else f"BL{blower}next"
@@ -135,10 +137,6 @@ class ArcticSpaCloudClient(ArcticSpaClientBase):
             settings["setFS"] = suspension
         if settings:
             await self._publish_command(settings)
-        return {}
-
-    async def set_easymode(self, on: bool) -> dict[str, Any]:
-        _LOGGER.warning("Cloud: easymode toggle not available in this firmware")
         return {}
 
     async def activate_boost(self) -> dict[str, Any]:
@@ -373,14 +371,14 @@ class ArcticSpaCloudClient(ArcticSpaClientBase):
             if status == "connected":
                 self._state["connected"] = True
             elif status == "disconnected":
-                self._state["connected"] = False
+                mark_disconnected(self._state)
             else:
                 return
             if self._on_update:
                 self._on_update(self._state.copy())
 
         elif topic.startswith("$aws/events/presence/disconnected/"):
-            self._state["connected"] = False
+            mark_disconnected(self._state)
             if self._on_update:
                 self._on_update(self._state.copy())
 
@@ -391,7 +389,7 @@ class ArcticSpaCloudClient(ArcticSpaClientBase):
                 break
 
             if self._mqtt_client is None:
-                self._state["connected"] = False
+                mark_disconnected(self._state)
                 if self._on_update:
                     self._on_update(self._state.copy())
 

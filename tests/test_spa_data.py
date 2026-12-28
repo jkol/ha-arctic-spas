@@ -52,6 +52,30 @@ def test_normalise_native_live_pump_high_firmware_quirk():
     assert result["pump1"] == "high"
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, "off"),
+        (15, "low"),  # YOC 3.x Low (jkol/ha-arctic-spas#4)
+        (100, "high"),  # YOC 3.x High
+        (16, "high"),
+        (14, "off"),
+        (1, "low"),  # legacy 0/1/2 convention
+        (2, "high"),
+    ],
+)
+def test_normalise_native_live_pump1_raw_values(raw, expected):
+    result = normalise_native_live({"P1": raw})
+    assert result["pump1"] == expected
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5])
+@pytest.mark.parametrize(("raw", "expected"), [(0, "off"), (15, "low"), (100, "high")])
+def test_normalise_native_live_other_pumps_raw_values(n, raw, expected):
+    result = normalise_native_live({f"P{n}": raw})
+    assert result[f"pump{n}"] == expected
+
+
 def test_normalise_native_live_lights_bool(native_live_payload):
     result = normalise_native_live(native_live_payload)
     assert result["lights"] is True
@@ -123,6 +147,19 @@ def test_normalise_native_live_spaboy_inline():
     assert result["orp"] == 650
     assert result["ph_status"] == "ok"
     assert result["orp_status"] == "low"
+
+
+@pytest.mark.parametrize("raw", [-1, 102, 255, None, False, True, "bad", float("nan")])
+def test_invalid_electrode_life_clears_reading(raw):
+    result = normalise_native_live({"sbWear": raw})
+    assert result["spaboy_electrode_life"] is None
+    assert result["spaboy_electrode_measuring"] is False
+
+
+def test_electrode_life_ignored_when_module_offline():
+    result = normalise_native_live({"SBConnected": False, "sbWear": 100})
+    assert result["spaboy_electrode_life"] is None
+    assert result["spaboy_electrode_measuring"] is None
 
 
 def test_normalise_native_live_missing_keys_not_in_output():
@@ -224,7 +261,7 @@ def test_resolve_native_capabilities_basic():
     assert caps.pump3 is True
     assert caps.spaboy is True
     assert caps.has_exhaust is True
-    assert caps.has_easymode is False
+    assert caps.has_easymode is True
     assert caps.has_filter_suspension is False
 
 
