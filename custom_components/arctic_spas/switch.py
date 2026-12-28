@@ -6,9 +6,12 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
+import aiohttp
+import aiomqtt
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -18,7 +21,7 @@ from .const import DOMAIN
 from .coordinator import ArcticSpaCoordinator
 from .economy import EconomyControl
 from .entity_base import device_info
-from .spa_data import SpaCapabilities
+from .spa_data import SpaCapabilities, ez_mode_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -167,11 +170,13 @@ async def async_setup_entry(
     coordinator: ArcticSpaCoordinator = hass.data[DOMAIN][entry.entry_id]
     caps = coordinator.capabilities
 
-    entities = [
+    entities: list[SwitchEntity] = [
         ArcticSpaSwitch(coordinator, entry, desc)
         for desc in SWITCHES
         if desc.capabilities_check is None or desc.capabilities_check(caps)
     ]
+    if caps.has_easymode:
+        entities.append(ArcticSpaEZMode(coordinator, entry))
     async_add_entities(entities)
     if economy := coordinator.economy:
         economy.async_when_supported(
@@ -181,6 +186,39 @@ async def async_setup_entry(
                 ArcticSpaEconomyHeater(coordinator, entry, economy, "MidPeakHeater", "Mid-peak heating"),
             ]),
         )
+
+
+class ArcticSpaEZMode(CoordinatorEntity[ArcticSpaCoordinator], SwitchEntity):
+    """Control all installed pumps and follow manual speed changes."""
+
+    _attr_has_entity_name = True
+    _attr_name = "EZ Mode"
+    _attr_icon = "mdi:waves-arrow-up"
+
+    def __init__(self, coordinator: ArcticSpaCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_ez_mode"
+        self._attr_device_info = device_info(entry, coordinator.capabilities)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.is_on is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        return ez_mode_state(self.coordinator.data or {})
+
+    async def _set_mode(self, on: bool) -> None:
+        try:
+            await self.coordinator.client.set_easymode(on)
+        except (ArcticSpaApiError, aiohttp.ClientError, aiomqtt.MqttError, OSError) as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_mode(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_mode(False)
 
 
 class ArcticSpaEconomyHeater(CoordinatorEntity[ArcticSpaCoordinator], SwitchEntity):

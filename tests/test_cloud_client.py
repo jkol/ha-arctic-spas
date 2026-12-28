@@ -174,8 +174,9 @@ async def test_set_spaboy_orp(connected_client):
 
 
 @pytest.mark.asyncio
-async def test_set_easymode_is_noop(connected_client):
-    await connected_client.set_easymode(True)
+async def test_ez_mode_needs_configuration(connected_client):
+    with pytest.raises(ArcticSpaApiError, match="pump configuration"):
+        await connected_client.set_easymode(True)
     connected_client._mqtt_client.publish.assert_not_awaited()
 
 
@@ -469,10 +470,11 @@ async def test_set_pump2_two_speed_toggle(
 
 def test_spaboy_diagnostic_topics(client):
     client._dispatch(f"{client._topic_base}/sett", '{"SBConnected":true,"SBFWVer":"1.0.36"}')
-    client._dispatch(f"{client._topic_base}/live", '{"sbSM":9,"sbProducing":true}')
+    client._dispatch(f"{client._topic_base}/live", '{"sbSM":9,"sbProducing":true,"sbWear":84}')
     client._dispatch(f"{client._topic_base}/error", '{"ERR11":false}')
     assert client._state["spaboy_connected"] is True
     assert client._state["spaboy_firmware"] == "1.0.36"
     assert client._state["spaboy_producing"] is True
     assert client._state["spaboy_generation_state"] == "manual_generate"
+    assert client._state["spaboy_electrode_life"] == 84
     assert client._state["spaboy_communication_error"] is False

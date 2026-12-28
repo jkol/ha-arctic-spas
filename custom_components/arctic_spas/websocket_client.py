@@ -31,6 +31,7 @@ from .api import (
     ArcticSpaLocalScreenOnlyError,
 )
 from .native_protocol import NativeProtocolMixin
+from .spa_data import mark_disconnected
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -280,7 +281,7 @@ class ArcticSpaWebSocketClient(NativeProtocolMixin, ArcticSpaClientBase):
                 break
 
             # Mark disconnected
-            self._state["connected"] = False
+            mark_disconnected(self._state)
             if self._on_update:
                 self._on_update(self._state.copy())
 

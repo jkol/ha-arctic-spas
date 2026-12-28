@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import ArcticSpaApiError
-from .const import DOMAIN
+from .const import CONF_MODE, DOMAIN, ConnectionMode
 from .coordinator import ArcticSpaCoordinator
 from .entity_base import device_info
 
@@ -27,7 +27,7 @@ async def async_setup_entry(
     entities: list[ButtonEntity] = [
         ArcticSpaFiltrationBoostButton(coordinator, entry),
     ]
-    if caps.has_easymode:
+    if entry.data.get(CONF_MODE) == ConnectionMode.CLOUD:
         entities.append(ArcticSpaEasyModeButton(coordinator, entry))
     if caps.has_spaboy_boost:
         entities.append(ArcticSpaSpaBoyBoostButton(coordinator, entry))
@@ -81,11 +81,7 @@ class ArcticSpaSpaBoyBoostButton(CoordinatorEntity[ArcticSpaCoordinator], Button
 
 
 class ArcticSpaEasyModeButton(CoordinatorEntity[ArcticSpaCoordinator], ButtonEntity):
-    """Button that activates easy mode on the spa.
-
-    Easy mode triggers pump activity but the API never returns an easymode
-    status field, so this is modelled as a stateless button rather than a switch.
-    """
+    """Keep the existing Cloud button as a shortcut to turn EZ Mode on."""
 
     _attr_has_entity_name = True
     _attr_name = "Easy Mode"

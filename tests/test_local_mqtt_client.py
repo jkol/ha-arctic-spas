@@ -120,7 +120,7 @@ async def mqtt_client(broker):
 
 
 _LIVE = {"action": "publish", "topic": "live",
-         "data": {"STemp": 100, "TSP": 98, "P1": 15, "Li": 1}}
+         "data": {"STemp": 100, "TSP": 98, "P1": 15, "Li": 1, "sbWear": 84}}
 _SETT = {"action": "publish", "topic": "sett",
          "data": {"TSP": 97, "FF": 4, "FD": 2, "cfgSB": True}}
 _CONST = {"action": "publish", "topic": "const", "data": {"maxTemp": 104}}
@@ -181,6 +181,7 @@ async def test_incoming_live_updates_state_and_invokes_on_update(mqtt_client, br
     assert mqtt_client._state["setpointF"] == 98
     assert mqtt_client._state["pump1"] == "low"  # YOC 3.x reports Low as 15
     assert mqtt_client._state["lights"] is True
+    assert mqtt_client._state["spaboy_electrode_life"] == 84
     assert mqtt_client._state["connected"] is True
     assert updates and updates[-1]["temperatureF"] == 100
 
@@ -253,9 +254,10 @@ async def test_set_filter_schedule_publishes_once(connected):
 
 
 @pytest.mark.asyncio
-async def test_set_easymode_is_noop(connected):
+async def test_ez_mode_needs_configuration(connected):
     client, client0 = connected
-    await client.set_easymode(True)
+    with pytest.raises(ArcticSpaApiError, match="pump configuration"):
+        await client.set_easymode(True)
     assert client0.published == []
 
 

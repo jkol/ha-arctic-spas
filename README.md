@@ -15,13 +15,13 @@ A HACS-compatible Home Assistant integration for [Arctic Spas](https://www.arcti
 |---|---|---|
 | **Climate** | Water temperature control | Set target temp; current temp display |
 | **Binary Sensor** | Connected, Problem, Exhaust fan, Economy mode, SpaBoy Connected, SpaBoy Chlorine Production | Problem = any active error code (diagnostic) |
-| **Sensor** | Water temp, setpoint, pH, ORP, SpaBoy Generation State, filter status, heater state, power consumption, error codes | pH and ORP appear when the spa reports them |
-| **Switch** | Lights, Filter suspension, Pumps 2–5, Blowers 1–2, SDS, YESS, Fogger, Peak heating, Mid-peak heating | Heating permissions are Direct-only |
+| **Sensor** | Water temp, setpoint, pH, ORP, SpaBoy Generation State, SpaBoy Electrode Life, filter status, heater state, power consumption, error codes | Electrode life requires a SpaBoy module that reports cell life |
+| **Switch** | Lights, EZ Mode, Filter suspension, Pumps 2–5, Blowers 1–2, SDS, YESS, Fogger, Peak heating, Mid-peak heating | Heating permissions are Direct-only |
 | **Select** | Pump 1 speed, SpaBoy CL range, Disable economy | Temporarily pause the economy schedule in Direct mode |
 | **Button** | Filter boost, SpaBoy boost, Easy Mode | |
 | **Number** | Filter frequency, Filter duration | Schedule configuration |
 
-Optional controls (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are only exposed when present in your spa's configuration. Easy Mode and Filter Suspension are Cloud-only.
+Optional controls (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are only exposed when present in your spa's configuration. Filter Suspension and the legacy Easy Mode button are Cloud-only.
 
 ## Requirements
 
@@ -43,7 +43,9 @@ Optional controls (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 | Economy / exhaust sensors | Yes | Yes |
 | Disable economy, Peak heating and Mid-peak heating | Yes | — |
 | SpaBoy production and connection diagnostics | Yes | Yes |
-| Easy Mode button | — | Yes |
+| SpaBoy electrode life | When reported | When reported |
+| EZ Mode switch (1–5 installed pumps) | Yes | Yes |
+| Legacy Easy Mode button | — | Yes |
 | Filter suspension | — | Yes |
 | SpaBoy pH/ORP | Yes | Yes |
 | Filter schedule config | Yes | Yes |
@@ -63,7 +65,7 @@ If the spa's IP changes (e.g. DHCP reassignment), the integration will automatic
 
 ### Cloud
 
-Authenticates with the My Arctic Spa dealer portal (`dealer.myarcticspa.com`) using your email and password, then connects to AWS IoT Core MQTT for real-time telemetry and commands. Unlocks Easy Mode and Filter Suspension controls not available in Direct mode. Your credentials are stored in HA's encrypted config storage. JWT tokens are refreshed automatically.
+Authenticates with the My Arctic Spa dealer portal (`dealer.myarcticspa.com`) using your email and password, then connects to AWS IoT Core MQTT for real-time telemetry and commands. Includes Filter Suspension and the legacy Easy Mode button. Your credentials are stored in HA's encrypted config storage. JWT tokens are refreshed automatically.
 
 ## Installation
 
@@ -90,6 +92,18 @@ If your Cloud account has multiple spas, you'll be prompted to choose one.
 
 A DHCP reservation is recommended for Direct mode so the spa's IP doesn't change between reboots.
 
+## EZ Mode
+
+Use the **EZ Mode** switch on the spa device to control all installed pumps (one to five). It works over local MQTT, local WebSocket and Cloud. It leaves lights, blowers and other accessories alone.
+
+- **On** brings every installed pump to high. Pumps already on high stay there.
+- **Off** stops every installed pump. If only some are running, you can still call `switch.turn_off` on the EZ Mode entity to stop them all.
+- **Manual changes** update the switch immediately. Lower or stop one pump from the topside, app or Home Assistant and the switch goes off while the other pumps keep running. Set them all to high and it goes back on.
+
+The switch waits for the spa to report its pump configuration and speeds. If a pump fails to reach its target, Home Assistant reports which pump it could not confirm. During filter boost, the spa locks Pump 1 on high. An Off command still stops the other pumps.
+
+Cloud users can also press the original **Easy Mode** button to turn EZ Mode on.
+
 ## Disable economy
 
 If you used the `_heat_now` entity, update your dashboard cards and automations to use the new `_disable_economy` entity after upgrading.
@@ -113,10 +127,15 @@ Open the spa device's **Diagnostics** section to check the following readings.
 | Entity | What it tells you |
 |---|---|
 | **SpaBoy Chlorine Production** | Whether the cell is producing chlorine now. Attributes include boost activity, electrode voltage (mV) and both electrode currents (mA). |
+| **SpaBoy Electrode Life** | The controller's estimate of remaining salt cell life, from 100% (full) to 0% (depleted). While the controller is measuring, the sensor shows **Unknown** and the `measuring` attribute is true. |
 | **SpaBoy Generation State** | The controller stage, such as automatic waiting, generating, suspended or boosted. The `state_code` attribute preserves the raw value for unrecognized stages. |
 | **SpaBoy Connected** | Whether the controller can communicate with the Spa Boy module. Attributes include firmware, raw status, communication error, observed disconnect count and the last disconnect and reconnect times. |
 
-The connection statistics reset when the integration loads. Loss of the Home Assistant link to the tub makes these diagnostics unavailable and does not count as a Spa Boy disconnect. Production and generation state are also unavailable while the module is disconnected.
+Home Assistant adds the electrode sensor only when the spa reports a SpaBoy module and provides a life reading or a measuring signal. A reported module connection takes precedence over the installation flag.
+
+The electrode sensor uses the same `sbWear` reading as the portal's **Cell Life** gauge. In Direct mode this comes from the tub over your local network. [Arctic Spas notes](https://ownersmanual.arcticspas.com/86-caring-for-your-spa-boy-system) that salt levels affect the estimate.
+
+The connection statistics reset when the integration loads. Loss of the Home Assistant link to the tub makes these diagnostics unavailable and does not count as a Spa Boy disconnect. Production, generation state and electrode life are also unavailable while the module is disconnected.
 
 ## Dashboard
 
@@ -256,7 +275,7 @@ segments:
 ### Optional entities not appearing (pH, ORP, blowers, power, etc.)
 - Starting in 0.4.2, Home Assistant shows each pH and ORP reading and status as soon as the spa sends it, even if the API shows `spaboy_connected: false`. If the spa reports Spa Boy® as installed, Home Assistant still creates all four sensors at startup. See [issue #5](https://github.com/jkol/ha-arctic-spas/issues/5).
 - Spa Boy® Boost, CL Range and other optional hardware controls still require the spa to report the hardware in its `sett` topic
-- Easy Mode and Filter Suspension are Cloud-only — they will not appear in Direct mode
+- EZ Mode requires the spa to report its installed pump flags and each installed pump’s speed. Filter Suspension is Cloud-only.
 - Power and heater state sensors require the spa to report a CT clamp value
 
 ### Commands don't take effect

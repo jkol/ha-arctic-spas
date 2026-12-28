@@ -191,8 +191,9 @@ async def test_set_spaboy_orp(connected_client):
 
 
 @pytest.mark.asyncio
-async def test_set_easymode_is_noop(connected_client):
-    await connected_client.set_easymode(True)
+async def test_ez_mode_needs_configuration(connected_client):
+    with pytest.raises(ArcticSpaApiError, match="pump configuration"):
+        await connected_client.set_easymode(True)
     connected_client._ws.send_json.assert_not_awaited()
 
 

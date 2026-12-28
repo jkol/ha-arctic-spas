@@ -6,12 +6,13 @@ firmware payload format — same key names, same topic structure. The normaliser
 in this module are shared by both clients.
 
 Canonical state dict key reference:
-  temperatureF, setpointF, pump1-5, blower1-2, lights, easymode, filter_status,
+  temperatureF, setpointF, pump1-5, installed_pumps, blower1-2, lights, easymode, filter_status,
   filter_on, power_w, current_adc, heater1_state, heater2_state, exhaust,
   heater_outlet_temp_f, economy, fogger, sds, yess, ph, orp, ph_status,
   orp_status, filtration_frequency, filtration_duration, spaboy_orp_high,
   spaboy_orp_low, spaboy_ph_high, spaboy_ph_low, errors, connected,
-  spaboy_connected, spaboy_producing, spaboy_generation_state, data_timestamp
+  spaboy_configured, spaboy_connected, spaboy_producing, spaboy_generation_state,
+  spaboy_electrode_life, spaboy_electrode_measuring, data_timestamp
 """
 from __future__ import annotations
 
@@ -61,6 +62,7 @@ NATIVE_LIVE_KEY_MAP: dict[str, str] = {
 }
 
 PUMP_STATUS_MAP: dict[int, str] = {0: "off", 1: "low", 2: "high"}
+PUMP_IDS = ("1", "2", "3", "4", "5")
 FILTER_STATUS_MAP: dict[int, str] = {
     0: "idle", 1: "purge", 2: "filtering", 3: "suspended",
     4: "overtemperature", 5: "resuming", 6: "boost", 7: "sanitize",
@@ -114,12 +116,31 @@ def _spaboy_connection(payload: dict[str, Any], state: dict[str, Any]) -> None:
         return
     state["spaboy_connected"] = _flag(payload["SBConnected"])
     if not state["spaboy_connected"]:
-        # A reconnect must not bring back the last production state.
+        # Wait for fresh readings when the module reconnects.
         for key in (
             "spaboy_producing", "spaboy_generation_state", "spaboy_generation_code",
             "spaboy_boost", "spaboy_current_1_ma", "spaboy_current_2_ma", "spaboy_voltage_mv",
+            "spaboy_electrode_life", "spaboy_electrode_measuring",
         ):
             state[key] = None
+
+
+def mark_disconnected(state: dict[str, Any]) -> None:
+    """Invalidate pump speeds so a partial reconnect cannot cause a wrong pulse."""
+    state["connected"] = False
+    for pump in PUMP_IDS:
+        state.pop(f"pump{pump}", None)
+
+
+def ez_mode_state(state: dict[str, Any]) -> bool | None:
+    """Derive EZ Mode from actual pump speeds, including manual changes."""
+    pumps = state.get("installed_pumps")
+    if not pumps or not state.get("connected"):
+        return None
+    speeds = [state.get(f"pump{pump}") for pump in pumps]
+    if any(speed not in ("off", "low", "high") for speed in speeds):
+        return None
+    return all(speed == "high" for speed in speeds)
 
 
 def normalise_native_live(payload: dict[str, Any]) -> dict[str, Any]:
@@ -138,7 +159,7 @@ def normalise_native_live(payload: dict[str, Any]) -> dict[str, Any]:
         value = payload[ws_key]
 
         if canonical_key in ("pump1", "pump2", "pump3", "pump4", "pump5"):
-            if isinstance(value, int):
+            if type(value) is int and value >= 0:
                 # YOC 3.x native telemetry reports Off=0, Low=15, High=100
                 # (jkol/ha-arctic-spas#4); anything above 15 is high. The 0/1/2
                 # fallback is the legacy convention, kept so older payloads still map.
@@ -148,6 +169,8 @@ def normalise_native_live(payload: dict[str, Any]) -> dict[str, Any]:
                     value = "low"
                 else:
                     value = PUMP_STATUS_MAP.get(value, "off")
+            else:
+                value = None
         elif canonical_key == "filter_status":
             if isinstance(value, int):
                 value = FILTER_STATUS_MAP.get(value, "idle")
@@ -190,6 +213,14 @@ def normalise_native_live(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("sbORPind") is not None:
         result["orp_status"] = SPABOY_COLOR_MAP.get(payload["sbORPind"], "ok")
 
+    if "sbWear" in payload:
+        # The portal displays sbWear directly as remaining cell life. 101 means
+        # measuring. Ignore the separate per-electrode and test fields.
+        life = payload["sbWear"]
+        valid = type(life) in (int, float) and 0 <= life <= 100
+        result["spaboy_electrode_life"] = life if valid else None
+        result["spaboy_electrode_measuring"] = life == 101
+
     _spaboy_connection(payload, result)
 
     return result
@@ -197,6 +228,15 @@ def normalise_native_live(payload: dict[str, Any]) -> dict[str, Any]:
 
 def normalise_native_sett(payload: dict[str, Any], existing: dict[str, Any]) -> None:
     """Merge a native 'sett' topic payload into the canonical state dict."""
+    # Live frames include zeroes for empty slots. Use the equipment flags,
+    # keeping earlier flags on partial updates. Older spas assume Pump 1.
+    if any(f"cfgP{pump}" in payload for pump in PUMP_IDS):
+        previous = existing.get("installed_pumps", ("1",))
+        existing["installed_pumps"] = tuple(
+            pump for pump in PUMP_IDS if payload.get(f"cfgP{pump}", pump in previous)
+        )
+    if "cfgSB" in payload:
+        existing["spaboy_configured"] = _flag(payload["cfgSB"])
     _spaboy_connection(payload, existing)
     if payload.get("SBFWVer"):
         existing["spaboy_firmware"] = str(payload["SBFWVer"])
@@ -263,7 +303,7 @@ class SpaCapabilities:
     has_filter_suspension: bool = False
     has_spaboy_diagnostics: bool = False
     has_spaboy_boost: bool = False
-    has_easymode: bool = False
+    has_easymode: bool = True
     has_errors: bool = True
     has_network_info: bool = False
     has_rfid: bool = False
@@ -284,8 +324,8 @@ def resolve_native_capabilities(
     boolean flags indicating which hardware is installed. Both Direct and
     Cloud modes receive this same topic.
 
-    Cloud mode enables additional capabilities (easymode, filter suspension)
-    that Direct mode can't support due to protocol limitations.
+    Both modes can control EZ Mode through individual pump commands.
+    Filter suspension is only exposed in Cloud mode.
     """
     return SpaCapabilities(
         pump2=bool(settings.get("cfgP2", False)),
@@ -309,7 +349,6 @@ def resolve_native_capabilities(
         has_filter_suspension=is_cloud,
         has_spaboy_diagnostics=False,
         has_spaboy_boost=bool(settings.get("cfgSB", False)),
-        has_easymode=is_cloud,
         has_errors=True,
         has_network_info=False,
         has_rfid=bool(settings.get("cfgRFID", False)),

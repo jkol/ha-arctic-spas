@@ -1,6 +1,7 @@
 """Home Assistant discovery of Spa Boy water chemistry sensors."""
 from unittest.mock import patch
 
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.arctic_spas.const import (
@@ -89,6 +90,78 @@ async def test_configured_spaboy_before_first_reading(hass, enable_custom_integr
 SB_CONNECTED = "binary_sensor.tub_spaboy_connected"
 SB_PRODUCTION = "binary_sensor.tub_spaboy_chlorine_production"
 SB_STATE = "sensor.tub_spaboy_generation_state"
+SB_LIFE = "sensor.tub_spaboy_electrode_life"
+
+
+@pytest.mark.parametrize("settings", [
+    {}, {"cfgSB": False}, {"cfgSB": False, "SBConnected": False},
+    {"cfgSB": True, "SBConnected": False},
+])
+async def test_no_electrode_entity_without_module(hass, enable_custom_integrations, settings):
+    """A wear field alone, including a placeholder, cannot establish presence."""
+    client = await _setup_spa(hass, settings, {"sbWear": 0})
+    assert hass.states.get(SB_LIFE) is None
+    for value in (101, 100, 84, None):
+        client._handle_topic("live", {"sbWear": value})
+        await hass.async_block_till_done()
+        assert hass.states.get(SB_LIFE) is None
+
+
+async def test_electrode_life_late_configuration(hass, enable_custom_integrations):
+    client = await _setup_spa(hass, {}, {"sbWear": 79})
+    assert hass.states.get(SB_LIFE) is None
+    client._handle_topic("sett", {"cfgSB": True})
+    await hass.async_block_till_done()
+    assert hass.states.get(SB_LIFE).state == "79"
+    client._handle_topic("sett", {"cfgSB": False})
+    assert hass.states.get(SB_LIFE).state == "unavailable"
+
+
+async def test_electrode_life_reports_remaining_percentage(hass, enable_custom_integrations):
+    client = await _setup_spa(
+        hass, {"cfgSB": True, "SBConnected": True},
+        {"sbWear": 84, "sbWearE1": 100, "sbWearE2": 101, "sbWear_TEST": 12},
+    )
+    life = hass.states.get(SB_LIFE)
+    assert life.state == "84"
+    assert life.attributes["unit_of_measurement"] == "%"
+    assert life.attributes["state_class"] == "measurement"
+    assert life.attributes["measuring"] is False
+
+    client._handle_topic("live", {"sbProducing": True})
+    assert hass.states.get(SB_LIFE).state == "84"
+    client._handle_topic("live", {"sbWear": 101})
+    assert hass.states.get(SB_LIFE).state == "unknown"
+    assert hass.states.get(SB_LIFE).attributes["measuring"] is True
+    client._handle_topic("live", {"sbWear": 0})
+    assert hass.states.get(SB_LIFE).state == "0"
+    assert hass.states.get(SB_LIFE).attributes["measuring"] is False
+    client._handle_topic("live", {"sbWear": None})
+    assert hass.states.get(SB_LIFE).state == "unknown"
+
+
+async def test_electrode_life_waits_for_support(hass, enable_custom_integrations):
+    client = await _setup_spa(hass, {"cfgSB": True}, {"sbWearE1": 90, "sbWear_TEST": 85})
+    assert hass.states.get(SB_LIFE) is None
+    client._handle_topic("live", {"sbWear": 101})
+    await hass.async_block_till_done()
+    assert hass.states.get(SB_LIFE).state == "unknown"
+    assert hass.states.get(SB_LIFE).attributes["measuring"] is True
+    client._handle_topic("live", {"sbWear": 100})
+    assert hass.states.get(SB_LIFE).state == "100"
+
+
+async def test_electrode_life_without_config_flag_and_reconnect(hass, enable_custom_integrations):
+    client = await _setup_spa(hass, {"cfgSB": False}, {"SBConnected": True, "sbWear": 0})
+    assert hass.states.get(SB_LIFE).state == "0"
+    client._handle_topic("sett", {"SBConnected": False})
+    assert hass.states.get(SB_LIFE).state == "unavailable"
+    client._handle_topic("live", {"SBConnected": True})
+    assert hass.states.get(SB_LIFE).state == "unknown"
+    client._handle_topic("live", {"sbWear": 90})
+    assert hass.states.get(SB_LIFE).state == "90"
+    client._on_update({**client._state, "connected": False})
+    assert hass.states.get(SB_LIFE).state == "unavailable"
 
 
 async def test_spaboy_generation_and_connection(hass, enable_custom_integrations):

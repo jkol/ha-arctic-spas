@@ -13,7 +13,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -72,6 +72,14 @@ CHEMISTRY_SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:flask-outline",
     ),
+    ArcticSpaSensorDescription(
+        key="spaboy_electrode_life",
+        name="SpaBoy Electrode Life",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:battery-heart-outline",
+    ),
 )
 
 SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
@@ -88,22 +96,6 @@ SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
-    ),
-    ArcticSpaSensorDescription(
-        key="electrode_wear",
-        name="SpaBoy Electrode Wear",
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement="%",
-        icon="mdi:battery",
-        capabilities_check=lambda caps: caps.has_spaboy_diagnostics,
-    ),
-    ArcticSpaSensorDescription(
-        key="electrode_wear_status",
-        name="SpaBoy Electrode Wear Status",
-        device_class=SensorDeviceClass.ENUM,
-        options=["good", "ok", "fair", "low", "critical"],
-        icon="mdi:battery-alert",
-        capabilities_check=lambda caps: caps.has_spaboy_diagnostics,
     ),
     ArcticSpaSensorDescription(
         key="electrode_mah",
@@ -235,6 +227,11 @@ SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
 )
 
 
+def _spaboy_present(data: dict[str, Any]) -> bool:
+    """Prefer the module link over configuration when the spa reports both."""
+    return data.get("spaboy_connected", data.get("spaboy_configured")) is True
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -255,7 +252,16 @@ async def async_setup_entry(
 
     def _new_chemistry_sensors() -> list[ArcticSpaSensor]:
         data = coordinator.data or {}
-        found = [key for key in pending if caps.spaboy or data.get(key) is not None]
+        found = []
+        for key in pending:
+            supported = caps.spaboy
+            if key == "spaboy_electrode_life":
+                # A placeholder wear value alone cannot prove a cell is installed.
+                if not _spaboy_present(data):
+                    continue
+                supported = data.get("spaboy_electrode_measuring") is True
+            if supported or data.get(key) is not None:
+                found.append(key)
         return [ArcticSpaSensor(coordinator, entry, pending.pop(key)) for key in found]
 
     entities.extend(_new_chemistry_sensors())
@@ -295,8 +301,10 @@ class ArcticSpaSensor(CoordinatorEntity[ArcticSpaCoordinator], SensorEntity):
 
     @property
     def available(self) -> bool:
+        data = self.coordinator.data or {}
+        if self.entity_description.key == "spaboy_electrode_life":
+            return super().available and bool(data.get("connected")) and _spaboy_present(data)
         if self.entity_description.key == "spaboy_generation_state":
-            data = self.coordinator.data or {}
             if data.get("connected") is False or data.get("spaboy_connected") is False:
                 return False
         return super().available
@@ -305,6 +313,8 @@ class ArcticSpaSensor(CoordinatorEntity[ArcticSpaCoordinator], SensorEntity):
     def extra_state_attributes(self) -> dict | None:
         if self.entity_description.key == "spaboy_generation_state":
             return {"state_code": (self.coordinator.data or {}).get("spaboy_generation_code")}
+        if self.entity_description.key == "spaboy_electrode_life":
+            return {"measuring": (self.coordinator.data or {}).get("spaboy_electrode_measuring")}
         return None
 
     @property

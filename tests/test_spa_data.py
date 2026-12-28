@@ -149,6 +149,19 @@ def test_normalise_native_live_spaboy_inline():
     assert result["orp_status"] == "low"
 
 
+@pytest.mark.parametrize("raw", [-1, 102, 255, None, False, True, "bad", float("nan")])
+def test_invalid_electrode_life_clears_reading(raw):
+    result = normalise_native_live({"sbWear": raw})
+    assert result["spaboy_electrode_life"] is None
+    assert result["spaboy_electrode_measuring"] is False
+
+
+def test_electrode_life_ignored_when_module_offline():
+    result = normalise_native_live({"SBConnected": False, "sbWear": 100})
+    assert result["spaboy_electrode_life"] is None
+    assert result["spaboy_electrode_measuring"] is None
+
+
 def test_normalise_native_live_missing_keys_not_in_output():
     result = normalise_native_live({"STemp": 99})
     assert result["temperatureF"] == 99
@@ -248,7 +261,7 @@ def test_resolve_native_capabilities_basic():
     assert caps.pump3 is True
     assert caps.spaboy is True
     assert caps.has_exhaust is True
-    assert caps.has_easymode is False
+    assert caps.has_easymode is True
     assert caps.has_filter_suspension is False
 
 

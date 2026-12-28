@@ -14,8 +14,7 @@ directly over the socket; the port 1883 local MQTT broker
 native state, the envelope dispatcher, the public getters, and the command
 methods. Each transport supplies its own ``_send_command`` and lifecycle.
 
-The Cloud client uses a different (MQTT-topic-based) wire format and keeps its
-own dispatch logic — it does not use this mixin.
+The Cloud client keeps its own dispatch logic and shares the pump controls.
 """
 from __future__ import annotations
 
@@ -27,6 +26,7 @@ from typing import Any, Awaitable, Callable
 from .api import ArcticSpaApiError
 from .const import PUMP1_STATES, PUMP_STATES
 from .spa_data import (
+    ez_mode_state,
     normalise_native_error,
     normalise_native_live,
     normalise_native_sett,
@@ -116,7 +116,8 @@ async def step_pump_to(
     # re-reads the current speed and stops before pulsing when already there).
     for _ in range(len(ring)):
         current = get_current()
-        if current is None or current not in ring:
+        # A secondary pump reporting low may also need two confirmed steps.
+        if current not in PUMP1_STATES:
             # Unknown current speed — fall back to the legacy best-effort single
             # pulse and stop, rather than risk looping on a value we can't track.
             await send_pulse()
@@ -133,7 +134,62 @@ async def step_pump_to(
             return
 
 
-class NativeProtocolMixin:
+class PumpControlMixin:
+    """Serialize grouped and individual commands because each pulse is relative."""
+
+    _state: dict[str, Any]
+    _pump_lock: asyncio.Lock
+
+    async def _pulse_pump(self, pump: str) -> None:
+        raise NotImplementedError
+
+    async def _move_pump(
+        self, pump: str, target: str, *, group: tuple[str, ...] | None = None
+    ) -> None:
+        def current_speed() -> str | None:
+            # Recheck before each step. Never use the single-pulse fallback
+            # in a group command if telemetry drops or the pump list changes.
+            if group is not None and (
+                self._state.get("installed_pumps") != group or ez_mode_state(self._state) is None
+            ):
+                raise ArcticSpaApiError("EZ Mode needs current speeds for all installed pumps")
+            return self._state.get(f"pump{pump}")
+
+        await step_pump_to(
+            pump, target,
+            get_current=current_speed,
+            send_pulse=lambda: self._pulse_pump(pump),
+        )
+
+    async def set_pump(self, pump: str, state: str) -> dict[str, Any]:
+        async with self._pump_lock:
+            await self._move_pump(pump, state)
+        return {}
+
+    async def set_easymode(self, on: bool) -> dict[str, Any]:
+        """Set installed pumps once. Only the live speeds determine switch state."""
+        async with self._pump_lock:
+            pumps = self._state.get("installed_pumps")
+            if not pumps:
+                raise ArcticSpaApiError("Waiting for the spa's pump configuration")
+            target = "high" if on else "off"
+            # Stop Pump 1 last so its low -> high -> off cycle doesn't briefly
+            # turn EZ Mode back on while shutting down the other pumps.
+            order = pumps if on else reversed(pumps)
+            for pump in order:
+                if pump == "1" and self._state.get("filter_status") == "boost":
+                    continue  # The spa locks Pump 1 during filter boost.
+                await self._move_pump(pump, target, group=pumps)
+
+            failed = [pump for pump in pumps if self._state.get(f"pump{pump}") != target]
+            if failed:
+                raise ArcticSpaApiError(
+                    f"EZ Mode could not confirm {target} for pump(s) {', '.join(failed)}"
+                )
+        return {}
+
+
+class NativeProtocolMixin(PumpControlMixin):
     """Native-envelope parsing and command payloads shared by local transports.
 
     Subclasses must call :meth:`_init_native_state` from their ``__init__`` and
@@ -152,6 +208,7 @@ class NativeProtocolMixin:
     def _init_native_state(self) -> None:
         """Initialise the native state attributes. Call from ``__init__``."""
         self._state = {}
+        self._pump_lock = asyncio.Lock()
         self._settings = {}
         self._config = {}
         self._on_update = None
@@ -237,14 +294,8 @@ class NativeProtocolMixin:
         await self._send_command({"Linext": 1})
         return {}
 
-    async def set_pump(self, pump: str, state: str) -> dict[str, Any]:
-        await step_pump_to(
-            pump,
-            state,
-            get_current=lambda: self._state.get(f"pump{pump}"),
-            send_pulse=lambda: self._send_command({f"P{pump}next": 1}),
-        )
-        return {}
+    async def _pulse_pump(self, pump: str) -> None:
+        await self._send_command({f"P{pump}next": 1})
 
     async def set_blower(self, blower: str, on: bool) -> dict[str, Any]:
         key = f"Bl{blower}next" if blower == "1" else f"BL{blower}next"
@@ -269,10 +320,6 @@ class NativeProtocolMixin:
             settings["setFS"] = suspension
         if settings:
             await self._send_command(settings)
-        return {}
-
-    async def set_easymode(self, on: bool) -> dict[str, Any]:
-        _LOGGER.warning("WebSocket: easymode toggle not available in this firmware")
         return {}
 
     async def activate_boost(self) -> dict[str, Any]:
