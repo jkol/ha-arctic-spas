@@ -18,6 +18,14 @@ from custom_components.arctic_spas.websocket_client import ArcticSpaWebSocketCli
 OVERRIDE = "select.tub_disable_economy"
 PEAK = "switch.tub_peak_heating"
 MID = "switch.tub_mid_peak_heating"
+PERMISSIONS = {
+    "PeakHeater": PEAK,
+    "MidPeakHeater": MID,
+    "PeakFilter": "switch.tub_peak_filtration",
+    "MidPeakFilter": "switch.tub_mid_peak_filtration",
+    "PeakOzone": "switch.tub_peak_ozone",
+    "MidPeakOzone": "switch.tub_mid_peak_ozone",
+}
 
 
 class Spa:
@@ -36,6 +44,13 @@ class Spa:
     async def select(self, option):
         await self.hass.services.async_call(
             "select", "select_option", {"entity_id": OVERRIDE, "option": option}, blocking=True
+        )
+        await self.hass.async_block_till_done()
+
+    async def permission(self, key, allowed):
+        await self.hass.services.async_call(
+            "switch", "turn_on" if allowed else "turn_off",
+            {"entity_id": PERMISSIONS[key]}, blocking=True,
         )
         await self.hass.async_block_till_done()
 
@@ -154,6 +169,81 @@ async def test_switches_are_independent(hass, spa):
     assert spa.writes == [{"PeakHeater": 1}, {"MidPeakHeater": 1}, {"PeakHeater": 0}]
     assert hass.states.get(PEAK).state == "off"
     assert hass.states.get(MID).state == "on"
+
+
+@pytest.mark.parametrize("spa", [LocalTransport.MQTT, LocalTransport.WS], indirect=True)
+async def test_all_economy_permissions_are_independent(hass, spa):
+    spa.settings.update({"PeakFilter": 0, "PeakOzone": 0, "MidPeakOzone": 1})
+    spa.settings.update(dict.fromkeys(native_protocol.ECONOMY_DAYS, True))
+    spa.publish()
+    await hass.async_block_till_done()
+    original = spa.settings.copy()
+    for key, entity in PERMISSIONS.items():
+        initial = original[key]
+        assert hass.states.get(entity).state == ("on" if initial else "off")
+        spa.writes.clear()
+        await spa.permission(key, not initial)
+        assert hass.states.get(entity).state == ("off" if initial else "on")
+        assert spa.settings == {**original, key: 1 - initial}
+        await spa.permission(key, not initial)  # Already set, no second write.
+        await spa.permission(key, bool(initial))
+        assert spa.writes == [{key: 1 - initial}, {key: initial}]
+        assert all(type(write[key]) is int for write in spa.writes)
+        assert spa.settings == original
+
+
+async def test_optional_permissions_appear_individually(hass, spa):
+    assert hass.states.get(PERMISSIONS["PeakFilter"]) is None
+    assert hass.states.get(PERMISSIONS["MidPeakOzone"]) is None
+    assert hass.states.get(PERMISSIONS["PeakOzone"]).state == "on"
+    assert hass.states.get(PERMISSIONS["MidPeakFilter"]).state == "on"
+    spa.settings.update({"PeakFilter": 0, "MidPeakOzone": "0", "PeakOzone": 0})
+    spa.publish()
+    await hass.async_block_till_done()
+    assert hass.states.get(PERMISSIONS["PeakFilter"]).state == "off"
+    assert hass.states.get(PERMISSIONS["MidPeakOzone"]) is None
+    assert hass.states.get(PERMISSIONS["PeakOzone"]).state == "off"
+    assert spa.writes == []
+
+
+async def test_disappearing_permission_stops_write(hass, spa):
+    # An app edit or partial settings reply can race a switch command.
+    spa.settings.pop("PeakOzone")
+    with pytest.raises(HomeAssistantError, match="PeakOzone"):
+        await spa.permission("PeakOzone", False)
+    assert spa.writes == []
+    assert hass.states.get(PERMISSIONS["PeakOzone"]).state == "unavailable"
+    assert hass.states.get(PERMISSIONS["MidPeakFilter"]).state == "on"
+    spa.settings["PeakOzone"] = 0
+    spa.publish()
+    assert hass.states.get(PERMISSIONS["PeakOzone"]).state == "off"
+
+
+async def test_permission_switches_respect_override_and_app_edits(hass, spa):
+    spa.settings.update({"PeakFilter": 0, "MidPeakOzone": 0})
+    spa.settings.update(dict.fromkeys(native_protocol.ECONOMY_DAYS, True))
+    spa.publish()
+    await hass.async_block_till_done()
+    await spa.select("1 hour")
+    assert all(hass.states.get(entity).state == "unavailable" for entity in PERMISSIONS.values())
+    control = hass.data[DOMAIN][spa.entry.entry_id].economy
+    with pytest.raises(HomeAssistantError, match="Follow schedule"):
+        await control.async_set_permission("PeakFilter", True)
+    spa.settings.update({"PeakFilter": 1, "MidPeakOzone": 1})  # App changes
+    spa.publish()
+    await spa.select("Follow schedule")
+    assert hass.states.get(PERMISSIONS["PeakFilter"]).state == "on"
+    assert hass.states.get(PERMISSIONS["MidPeakOzone"]).state == "on"
+    assert all(write.keys() <= set(native_protocol.ECONOMY_DAYS) for write in spa.writes)
+
+
+async def test_unconfirmed_ozone_write(hass, spa, monkeypatch):
+    monkeypatch.setattr(native_protocol, "_SETTINGS_TIMEOUT", 0.05)
+    spa.ignore = True
+    with pytest.raises(HomeAssistantError, match="did not confirm"):
+        await spa.permission("PeakOzone", False)
+    assert spa.writes == [{"PeakOzone": 0}]
+    assert hass.states.get(PERMISSIONS["PeakOzone"]).state == "on"
 
 
 async def test_missing_or_invalid_permission(hass, spa):

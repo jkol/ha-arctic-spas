@@ -73,16 +73,22 @@ class EconomyControl:
         return economy_settings(self._client.get_settings())
 
     @callback
-    def async_when_supported(self, entry: ConfigEntry, add: Callable[[], None]) -> None:
+    def async_when_supported(
+        self, entry: ConfigEntry, add: Callable[[], None], *, permission: str | None = None
+    ) -> None:
         """Discover controls once, even if settings arrive after platform setup."""
-        if self.settings is not None:
+        def supported() -> bool:
+            settings = self.settings
+            return settings is not None and (permission is None or permission in settings)
+
+        if supported():
             add()
             return
 
         @callback
         def discover() -> None:
             nonlocal unsubscribe
-            if unsubscribe and self.settings is not None:
+            if unsubscribe and supported():
                 unsubscribe()
                 unsubscribe = None
                 add()
@@ -170,8 +176,8 @@ class EconomyControl:
         if hours:
             self._schedule(until)
 
-    async def async_set_heater(self, key: str, allowed: bool) -> None:
-        """Change a persistent setting only when the timer does not own it."""
+    async def async_set_permission(self, key: str, allowed: bool) -> None:
+        """Change one supported equipment permission outside an override."""
         async with self._lock:
             if self.until is not None:
                 raise HomeAssistantError(
@@ -179,6 +185,8 @@ class EconomyControl:
                 )
             try:
                 current = await self._client.read_economy_settings()
+                if key not in ECONOMY_PERMISSIONS or key not in current:
+                    raise HomeAssistantError(f"Spa did not report a valid {key} permission")
                 if current[key] != allowed:
                     await self._client.set_economy_settings({key: allowed})
             except _COMMAND_ERRORS as err:

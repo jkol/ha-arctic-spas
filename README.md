@@ -16,7 +16,7 @@ A HACS-compatible Home Assistant integration for [Arctic Spas](https://www.arcti
 | **Climate** | Water temperature control | Set target temp; current temp display |
 | **Binary Sensor** | Connected, Problem, Exhaust fan, Economy mode, SpaBoy Connected, SpaBoy Chlorine Production | Problem = any active error code (diagnostic) |
 | **Sensor** | Water temp, setpoint, pH, ORP, SpaBoy Generation State, SpaBoy Electrode Life, filter status, heater state, power consumption, error codes | Electrode life requires a SpaBoy module that reports cell life |
-| **Switch** | Lights, EZ Mode, Filter suspension, Pumps 2–5, Blowers 1–2, SDS, YESS, Fogger, Peak heating, Mid-peak heating | Heating permissions are Direct-only |
+| **Switch** | Lights, EZ Mode, Filter suspension, Pumps 2–5, Blowers 1–2, SDS, YESS, Fogger, peak and mid-peak permissions for heating, filtration and ozone | Economy permissions are Direct-only |
 | **Select** | Pump 1 speed, SpaBoy CL range, Disable economy | Temporarily pause the economy schedule in Direct mode |
 | **Button** | Filter boost, SpaBoy boost, Easy Mode | |
 | **Number** | Filter frequency, Filter duration | Schedule configuration |
@@ -41,7 +41,7 @@ Optional controls (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 | Power monitoring | Yes | Yes |
 | Heater state sensors | Yes | Yes |
 | Economy / exhaust sensors | Yes | Yes |
-| Disable economy, Peak heating and Mid-peak heating | Yes | — |
+| Disable economy and peak/mid-peak permissions | Yes | — |
 | SpaBoy production and connection diagnostics | Yes | Yes |
 | SpaBoy electrode life | When reported | When reported |
 | EZ Mode switch (1–5 installed pumps) | Yes | Yes |
@@ -116,9 +116,21 @@ Open the spa device in Home Assistant and choose **Disable economy → 2 hours**
 - **App edits** — Home Assistant restores only the flags it changed. If it sees you change one of those flags, it leaves that flag alone for the rest of the override. If you undo every change, the timer ends. The spa cannot distinguish saving the same value from making no change. Changes made and reversed between reports can also go undetected. To keep a paused day unchecked permanently, choose **Follow schedule** first, then edit the day in the app.
 - **Flashing Econ** — Pausing the weekday cleared the topside indicator on YOC 3.2.14. If the spa doesn't report all seven days, the integration instead enables the available peak and mid-peak permissions for heating, filtration and ozone. In this case **Econ** can keep flashing and **Economy Mode** can stay on. Check **Heater 1 State** and **Filter Status** for actual activity.
 
-For lasting changes, use **Peak heating** and **Mid-peak heating** under **Configuration**. On allows normal heating during that period. These switches are unavailable during an override. All three controls appear when a Direct connection reports both heater settings.
-
 Home Assistant saves the original settings locally and verifies changes with the spa. The **Disable economy** attribute `ends_at` shows the deadline. If Home Assistant or the tub is offline at that time, the override can remain in effect until Home Assistant reconnects. It restores overdue settings on startup and retries failed restores every minute (`restore_pending`). Choose **Follow schedule** before disabling or removing the integration.
+
+### Peak and mid-peak permissions
+
+For lasting changes in Direct mode, open the spa device’s **Configuration** section. Each switch controls one permission for one economy period.
+
+| Equipment | Peak | Mid-peak |
+|---|---|---|
+| Heater | **Peak heating** | **Mid-peak heating** |
+| Filter | **Peak filtration** | **Mid-peak filtration** |
+| Ozone generator | **Peak ozone** | **Mid-peak ozone** |
+
+**On** allows the equipment to run normally during that period. **Off** restricts it during that period. The spa decides when to run each cycle. Changing a permission leaves your weekdays, time slots and cycle settings alone.
+
+The spa must report both heater permissions to support economy controls. Each filtration and ozone switch appears when the spa reports its setting. During a temporary override, the switches become unavailable. Choose **Follow schedule** to end the override before editing them.
 
 ## SpaBoy diagnostics
 
