@@ -132,6 +132,14 @@ For lasting changes in Direct mode, open the spa device’s **Configuration** se
 
 The spa must report both heater permissions to support economy controls. Each filtration and ozone switch appears when the spa reports its setting. During a temporary override, the switches become unavailable. Choose **Follow schedule** to end the override before editing them.
 
+## SpaBoy electrode life
+
+Open **Sensors** on the spa device to find **SpaBoy Electrode Life**. It shows the estimated salt cell life remaining, from 100% (full) to 0% (depleted). While the controller is measuring, the sensor shows **Unknown** and the `measuring` attribute is true.
+
+Home Assistant adds the electrode sensor only when the spa reports a SpaBoy module and provides a life reading or a measuring signal. A reported module connection takes precedence over the installation flag.
+
+The electrode sensor uses the same `sbWear` reading as the portal's **Cell Life** gauge. In Direct mode this comes from the tub over your local network. [Arctic Spas notes](https://ownersmanual.arcticspas.com/86-caring-for-your-spa-boy-system) that salt levels affect the estimate.
+
 ## SpaBoy diagnostics
 
 Open the spa device's **Diagnostics** section to check the following readings.
@@ -139,13 +147,8 @@ Open the spa device's **Diagnostics** section to check the following readings.
 | Entity | What it tells you |
 |---|---|
 | **SpaBoy Chlorine Production** | Whether the cell is producing chlorine now. Attributes include boost activity, electrode voltage (mV) and both electrode currents (mA). |
-| **SpaBoy Electrode Life** | The controller's estimate of remaining salt cell life, from 100% (full) to 0% (depleted). While the controller is measuring, the sensor shows **Unknown** and the `measuring` attribute is true. |
 | **SpaBoy Generation State** | The controller stage, such as automatic waiting, generating, suspended or boosted. The `state_code` attribute preserves the raw value for unrecognized stages. |
 | **SpaBoy Connected** | Whether the controller can communicate with the Spa Boy module. Attributes include firmware, raw status, communication error, observed disconnect count and the last disconnect and reconnect times. |
-
-Home Assistant adds the electrode sensor only when the spa reports a SpaBoy module and provides a life reading or a measuring signal. A reported module connection takes precedence over the installation flag.
-
-The electrode sensor uses the same `sbWear` reading as the portal's **Cell Life** gauge. In Direct mode this comes from the tub over your local network. [Arctic Spas notes](https://ownersmanual.arcticspas.com/86-caring-for-your-spa-boy-system) that salt levels affect the estimate.
 
 The connection statistics reset when the integration loads. Loss of the Home Assistant link to the tub makes these diagnostics unavailable and does not count as a Spa Boy disconnect. Production, generation state and electrode life are also unavailable while the module is disconnected.
 

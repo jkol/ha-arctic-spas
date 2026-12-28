@@ -77,7 +77,6 @@ CHEMISTRY_SENSORS: tuple[ArcticSpaSensorDescription, ...] = (
         name="SpaBoy Electrode Life",
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
-        entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:battery-heart-outline",
     ),
 )

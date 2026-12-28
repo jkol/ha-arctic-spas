@@ -2,6 +2,7 @@
 from unittest.mock import patch
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.arctic_spas.const import (
@@ -122,6 +123,7 @@ async def test_electrode_life_reports_remaining_percentage(hass, enable_custom_i
         hass, {"cfgSB": True, "SBConnected": True},
         {"sbWear": 84, "sbWearE1": 100, "sbWearE2": 101, "sbWear_TEST": 12},
     )
+    assert er.async_get(hass).async_get(SB_LIFE).entity_category is None
     life = hass.states.get(SB_LIFE)
     assert life.state == "84"
     assert life.attributes["unit_of_measurement"] == "%"
