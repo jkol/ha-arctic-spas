@@ -102,6 +102,19 @@ async def test_direct_successful_setup(hass):
     assert result["data"][CONF_LOCAL_HOST] == MOCK_HOST
 
 
+async def test_direct_setup_over_local_mqtt(hass, mock_mqtt_probe):
+    mock_mqtt_probe.return_value = True
+    result = await _init_flow(hass)
+    result = await _pick_direct(hass, result["flow_id"])
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_LOCAL_HOST: MOCK_HOST},
+    )
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_LOCAL_HOST] == MOCK_HOST
+
+
 async def test_direct_cannot_connect(hass):
     with patch(
         "custom_components.arctic_spas.config_flow.async_get_clientsession"

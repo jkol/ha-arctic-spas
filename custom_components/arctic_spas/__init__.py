@@ -55,6 +55,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     mode = entry.data.get(CONF_MODE)
 
     if mode == ConnectionMode.DIRECT:
+        from .local_mqtt_client import (  # noqa: PLC0415
+            ArcticSpaLocalMqttClient,
+            async_probe_mqtt,
+        )
         from .websocket_client import ArcticSpaWebSocketClient  # noqa: PLC0415
 
         host = entry.data[CONF_LOCAL_HOST]
@@ -67,7 +71,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             _LOGGER.info("Persisted new spa IP %s to config entry", new_host)
 
-        client: Any = ArcticSpaWebSocketClient(
+        # Newer firmware only allows local MQTT; older firmware only WebSocket.
+        # Detected on every setup so a firmware update needs no reconfigure.
+        client_class = (
+            ArcticSpaLocalMqttClient
+            if await async_probe_mqtt(host)
+            else ArcticSpaWebSocketClient
+        )
+        client: Any = client_class(
             host, mac=mac, on_host_changed=_on_host_changed,
         )
         coordinator = ArcticSpaCoordinator(hass, client, push_mode=True)
@@ -78,7 +89,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             await client.start(_on_direct_update)
             await coordinator.async_config_entry_first_refresh()
-            await client.wait_for_config(timeout=5.0)
+            # Without settings the spa is not really talking to us (firmware that
+            # blocks WebSocket still accepts the handshake), so retry later.
+            if not await client.wait_for_config(timeout=5.0):
+                raise ArcticSpaApiError(f"No settings received from spa at {host}")
         except (ArcticSpaApiError, OSError, asyncio.TimeoutError) as err:
             await client.stop()
             raise ConfigEntryNotReady(str(err)) from err

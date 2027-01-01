@@ -16,6 +16,7 @@ from .cloud_client import (
     async_dealer_login,
     async_get_spas,
 )
+from .local_mqtt_client import async_probe_mqtt
 from .const import (
     CONF_CLOUD_DEALERSHIP_ID,
     CONF_CLOUD_EMAIL,
@@ -87,13 +88,13 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_direct(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Direct mode — validate by connecting to ws://<host>:8765."""
+        """Direct mode — validate over local MQTT, falling back to WebSocket."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
             host = user_input[CONF_LOCAL_HOST].strip()
 
-            error = await self._validate_ws(host)
+            error = await self._validate_direct(host)
             if error:
                 errors["base"] = error
 
@@ -224,7 +225,7 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             host = user_input[CONF_LOCAL_HOST].strip()
-            error = await self._validate_ws(host)
+            error = await self._validate_direct(host)
             if error:
                 errors["base"] = error
             else:
@@ -291,6 +292,11 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     # ── Helpers ──────────────────────────────────────────────────────────────
+
+    async def _validate_direct(self, host: str) -> str | None:
+        if await async_probe_mqtt(host):
+            return None
+        return await self._validate_ws(host)
 
     async def _validate_ws(self, host: str) -> str | None:
         try:

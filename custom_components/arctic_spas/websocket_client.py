@@ -130,6 +130,10 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
     WebSocket connection.
     """
 
+    _LABEL = "WebSocket"
+    _PORT = _WS_PORT
+    _OFFLINE_AFTER_ATTEMPTS = 0  # Failed reconnects before reporting offline
+
     def __init__(
         self,
         host: str,
@@ -254,8 +258,8 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
             return True
         except asyncio.TimeoutError:
             _LOGGER.warning(
-                "WebSocket: settings not received within %.0fs — capabilities may use defaults",
-                timeout,
+                "%s: settings not received within %.0fs — capabilities may use defaults",
+                self._LABEL, timeout,
             )
             return False
 
@@ -315,17 +319,17 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
             if not self._running:
                 break
 
-            # Mark disconnected
-            self._state["connected"] = False
-            if self._on_update:
-                self._on_update(self._state.copy())
+            if self._reconnect_attempt >= self._OFFLINE_AFTER_ATTEMPTS:
+                self._state["connected"] = False
+                if self._on_update:
+                    self._on_update(self._state.copy())
 
             delay_idx = min(self._reconnect_attempt, len(_RECONNECT_DELAYS) - 1)
             delay = _RECONNECT_DELAYS[delay_idx]
             self._reconnect_attempt += 1
             _LOGGER.warning(
-                "WebSocket: connection lost — reconnecting in %ds (attempt %d)",
-                delay, self._reconnect_attempt,
+                "%s: connection lost — reconnecting in %ds (attempt %d)",
+                self._LABEL, delay, self._reconnect_attempt,
             )
             await self._close()
             await asyncio.sleep(delay)
@@ -336,9 +340,9 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
             try:
                 await self._connect()
                 self._reconnect_attempt = 0
-                _LOGGER.info("WebSocket: reconnected to %s:%d", self._host, _WS_PORT)
+                _LOGGER.info("%s: reconnected to %s:%d", self._LABEL, self._host, self._PORT)
             except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("WebSocket: reconnect failed: %s", err)
+                _LOGGER.warning("%s: reconnect failed: %s", self._LABEL, err)
 
                 if (
                     self._mac
@@ -350,32 +354,35 @@ class ArcticSpaWebSocketClient(ArcticSpaClientBase):
     async def _try_mac_recovery(self) -> None:
         """Attempt to find the spa's new IP via its MAC address in the ARP table."""
         _LOGGER.info(
-            "WebSocket: attempting MAC-based IP recovery for %s", self._mac,
+            "%s: attempting MAC-based IP recovery for %s", self._LABEL, self._mac,
         )
         new_ip = await async_resolve_ip_for_mac(self._mac)
         if not new_ip or new_ip == self._host:
             _LOGGER.debug(
-                "WebSocket: MAC recovery found no new IP (got %s, current %s)",
-                new_ip, self._host,
+                "%s: MAC recovery found no new IP (got %s, current %s)",
+                self._LABEL, new_ip, self._host,
             )
             return
 
         _LOGGER.info(
-            "WebSocket: MAC %s resolved to new IP %s (was %s) — switching",
-            self._mac, new_ip, self._host,
+            "%s: MAC %s resolved to new IP %s (was %s) — switching",
+            self._LABEL, self._mac, new_ip, self._host,
         )
         old_host = self._host
         self._host = new_ip
         try:
             await self._connect()
             self._reconnect_attempt = 0
-            _LOGGER.info("WebSocket: reconnected to %s:%d after IP change", self._host, _WS_PORT)
+            _LOGGER.info(
+                "%s: reconnected to %s:%d after IP change",
+                self._LABEL, self._host, self._PORT,
+            )
             if self._on_host_changed:
                 self._on_host_changed(new_ip)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning(
-                "WebSocket: new IP %s also failed (%s) — reverting to %s",
-                new_ip, err, old_host,
+                "%s: new IP %s also failed (%s) — reverting to %s",
+                self._LABEL, new_ip, err, old_host,
             )
             self._host = old_host
 

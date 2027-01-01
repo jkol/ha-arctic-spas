@@ -27,6 +27,16 @@ def mock_aiohttp_session():
 
 
 @pytest.fixture(autouse=True)
+def mock_mqtt_probe():
+    """Default to no local MQTT, so tests never touch the network."""
+    with patch(
+        "custom_components.arctic_spas.config_flow.async_probe_mqtt",
+        return_value=False,
+    ) as probe:
+        yield probe
+
+
+@pytest.fixture(autouse=True)
 def bypass_setup():
     """Skip full entry setup/teardown so config flow tests don't make real API calls."""
     with patch(

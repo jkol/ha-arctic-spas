@@ -7,7 +7,7 @@
 [![HACS Validation](https://github.com/jkol/ha-arctic-spas/actions/workflows/validate.yml/badge.svg)](https://github.com/jkol/ha-arctic-spas/actions/workflows/validate.yml)
 [![hassfest](https://github.com/jkol/ha-arctic-spas/actions/workflows/hassfest.yml/badge.svg)](https://github.com/jkol/ha-arctic-spas/actions/workflows/hassfest.yml)
 
-A HACS-compatible Home Assistant integration for [Arctic Spas](https://www.arcticspas.com/) hot tubs. Supports two connection modes: **Direct** (local WebSocket, no cloud) and **Cloud** (dealer portal + AWS IoT MQTT).
+A HACS-compatible Home Assistant integration for [Arctic Spas](https://www.arcticspas.com/) hot tubs. Supports two connection modes: **Direct** (local MQTT or WebSocket, no cloud) and **Cloud** (dealer portal + AWS IoT MQTT).
 
 ## Features
 
@@ -28,7 +28,7 @@ Optional features (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 - Home Assistant 2024.1.0 or newer
 - [HACS](https://hacs.xyz/) installed
 - Arctic Spas hot tub with a **YOC controller** running **YOC firmware 3.x or newer**
-- **Spas with Ecopak controls are not supported.** Ecopak is a different controller platform (it's the one the Arctic Spas DirectConnect app works with), not an older YOC version. It doesn't serve the local WebSocket on port 8765, and its cloud feed doesn't match the YOC topics this integration reads. See [issue #2](https://github.com/jkol/ha-arctic-spas/issues/2).
+- **Spas with Ecopak controls are not supported.** Ecopak is a different controller platform (it's the one the Arctic Spas DirectConnect app works with), not an older YOC version. It doesn't serve the local WebSocket on port 8765 (local MQTT is untested), and its cloud feed doesn't match the YOC topics this integration reads. See [issue #2](https://github.com/jkol/ha-arctic-spas/issues/2).
   - Direct mode: spa reachable on your local network
   - Cloud mode: a My Arctic Spa portal account (dealer.myarcticspa.com)
 
@@ -37,7 +37,7 @@ Optional features (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 | Feature | Direct | Cloud |
 |---|---|---|
 | Internet required | No | Yes |
-| Update frequency | ~500ms real-time push | Real-time push |
+| Update frequency | Push on change (see below) | Real-time push |
 | Power monitoring | Yes | Yes |
 | Heater state sensors | Yes | Yes |
 | Economy / exhaust sensors | Yes | Yes |
@@ -48,7 +48,7 @@ Optional features (Spa Boy®, SDS, YESS, fogger, blowers, pump 4/5, exhaust) are
 
 ### Direct (recommended)
 
-Connects directly to the spa over WebSocket on port 8765. No internet required. ~500ms push updates, power monitoring, and full control with just the spa's local IP address.
+Connects directly to the spa on your network. No internet required. The integration uses the spa's local MQTT broker (port 1883) when available, which newer firmware requires, and otherwise the WebSocket on port 8765. Push updates, power monitoring, and full control with just the spa's local IP address.
 
 If the spa's IP changes (e.g. DHCP reassignment), the integration will automatically find the new IP via the spa's MAC address in the ARP table and persist the change.
 
@@ -132,7 +132,16 @@ segments:
 ## Technical Notes
 
 ### Direct mode
-- WebSocket endpoint: `ws://<spa-ip>:8765`
+The transport is detected at each startup, so a firmware update needs no reconfiguration.
+
+**Local MQTT** (port 1883, no login; used by YOC 3.2.15):
+- Subscribes to `/local/lpc`; publishes `{"query": 0}` and commands to `/local/serial`
+- The spa pushes changes; one status query a minute recovers anything missed
+- Built for weak Wi-Fi: setup repeats the query until data arrives, commands are never re-sent (most are toggles), reconnects after about 3 minutes of silence, and reports offline only after a reconnect also fails
+- Anyone on your network can reach this broker, so treat the spa like any other unauthenticated LAN device
+
+**WebSocket** (older firmware; newer firmware rejects it with `local screen only`):
+- Endpoint: `ws://<spa-ip>:8765`
 - On connect, sends `{"query": 0}` to trigger a full state dump; spa then streams `live` at ~500ms
 - Commands are JSON sent on the same connection (e.g. `{"P1next": 1}`, `{"setTSP": 102}`)
 - Reconnects automatically with exponential backoff (5 s → 10 s → 30 s → 60 s → 120 s)
@@ -150,9 +159,9 @@ segments:
 
 ### Direct mode: "Cannot connect"
 - Confirm the spa's IP address in your router's DHCP client list
-- Ensure port 8765 is reachable from your HA host
+- Ensure port 1883 (or 8765 on older firmware) is reachable from your HA host
 - Verify the spa is running YOC firmware 3.x — earlier firmware uses a different protocol not supported by this integration
-- If Cloud mode logs `settings not received` and Direct mode can't connect to port 8765, the spa probably has Ecopak controls, which aren't supported
+- If Cloud mode logs `settings not received` and Direct mode can't connect, the spa probably has Ecopak controls, which aren't supported
 - Check HA logs (**Settings → System → Logs**) for details
 
 ### Cloud mode: "Invalid credentials"
